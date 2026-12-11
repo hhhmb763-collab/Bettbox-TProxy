@@ -3,10 +3,12 @@
 # Installed to /data/adb/bettbox/bettbox-proxy.sh by the app (via su).
 # Subcommands: start | stop | restart | status | boot | check | rules
 #
-# Architecture:
-#   TCP  -> iptables nat OUTPUT REDIRECT  -> redir-port  (9797)
-#   UDP  -> mangle OUTPUT MARK + policy route via lo + mangle PREROUTING
-#           TPROXY                        -> tproxy-port (9898)
+# Architecture (ports recognized from the user's config redir-port /
+# tproxy-port, passed via proxy.conf; never hardcoded, 0 = not set):
+#   both set    : TCP nat REDIRECT -> redir-port, UDP MARK+TPROXY -> tproxy-port
+#   redir only  : TCP+DNS proxied, UDP direct
+#   tproxy only : TCP+UDP MARK+TPROXY -> tproxy-port
+#   neither     : refuse to start, write no rules (avoid black-holing)
 #   DNS  -> nat OUTPUT REDIRECT 53        -> mihomo dns listen (1053)
 # The mihomo daemon runs as root, detached from the app process, so
 # swiping the app away from recents does not stop the proxy.
@@ -20,9 +22,10 @@ LOG_FILE=$BASE/logs/mihomo.log
 AUTOSTART_FLAG=$BASE/autostart
 STARTUP_LOG=$BASE/logs/startup.log
 
-# Defaults; overridden by proxy.conf (written by the app).
-REDIR_PORT=9797
-TPROXY_PORT=9898
+# Defaults; overridden by proxy.conf (written by the app from the
+# ports recognized in the user's config). 0 = not configured.
+REDIR_PORT=0
+TPROXY_PORT=0
 DNS_PORT=1053
 APP_UID=""
 BYPASS_UIDS=""
@@ -36,6 +39,16 @@ ROUTING_MARK=666
 TPROXY_MARK=1
 ROUTE_TABLE=100
 [ -f "$PROXY_CONF" ] && . "$PROXY_CONF"
+
+# Derive takeover mode from the recognized ports.
+HAS_REDIR=0;  [ "$REDIR_PORT" -gt 0 ] 2>/dev/null && HAS_REDIR=1
+HAS_TPROXY=0; [ "$TPROXY_PORT" -gt 0 ] 2>/dev/null && HAS_TPROXY=1
+# ENABLE_UDP_TPROXY=0 is appended by the app when the kernel lacks the
+# TPROXY target (probe degrade).
+USE_TPROXY=0
+[ "$HAS_TPROXY" = "1" ] && [ "$ENABLE_UDP_TPROXY" = "1" ] && USE_TPROXY=1
+TCP_TPROXY=0
+[ "$HAS_REDIR" = "0" ] && [ "$USE_TPROXY" = "1" ] && TCP_TPROXY=1
 
 PRIVATE_V4="0.0.0.0/8 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
 PRIVATE_V6="::1/128 fe80::/10 fc00::/7 ff00::/8"
@@ -71,6 +84,7 @@ clear_rules() {
     # IPv4
     while ipt -t nat -C OUTPUT -j BETTBOX_NAT; do ipt -t nat -D OUTPUT -j BETTBOX_NAT; done
     while ipt -t mangle -C OUTPUT -p udp -j BETTBOX_MANGLE; do ipt -t mangle -D OUTPUT -p udp -j BETTBOX_MANGLE; done
+    while ipt -t mangle -C OUTPUT -j BETTBOX_MANGLE; do ipt -t mangle -D OUTPUT -j BETTBOX_MANGLE; done
     while ipt -t mangle -C PREROUTING -j BETTBOX_PRE; do ipt -t mangle -D PREROUTING -j BETTBOX_PRE; done
     while ipt -t filter -C INPUT -j BETTBOX_IN; do ipt -t filter -D INPUT -j BETTBOX_IN; done
     ipt -t filter -F BETTBOX_IN; ipt -t filter -X BETTBOX_IN
@@ -84,6 +98,7 @@ clear_rules() {
     # IPv6
     while ipt6 -t nat -C OUTPUT -j BETTBOX_NAT6; do ipt6 -t nat -D OUTPUT -j BETTBOX_NAT6; done
     while ipt6 -t mangle -C OUTPUT -p udp -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -p udp -j BETTBOX_MANGLE6; done
+    while ipt6 -t mangle -C OUTPUT -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -j BETTBOX_MANGLE6; done
     while ipt6 -t mangle -C PREROUTING -j BETTBOX_PRE6; do ipt6 -t mangle -D PREROUTING -j BETTBOX_PRE6; done
     while ipt6 -t filter -C INPUT -j BETTBOX_IN6; do ipt6 -t filter -D INPUT -j BETTBOX_IN6; done
     ipt6 -t filter -F BETTBOX_IN6; ipt6 -t filter -X BETTBOX_IN6
@@ -117,13 +132,15 @@ add_bypass_rules() {
 }
 
 apply_rules_v4() {
-    # policy routing for marked UDP -> lo -> PREROUTING TPROXY
-    ip rule add fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE pref 100 || return 1
-    ip route add local 0.0.0.0/0 dev lo table $ROUTE_TABLE || return 1
-    # TPROXY needs relaxed rp_filter
-    for f in /proc/sys/net/ipv4/conf/all/rp_filter /proc/sys/net/ipv4/conf/default/rp_filter /proc/sys/net/ipv4/conf/lo/rp_filter; do
-        [ -w "$f" ] && echo 0 > "$f" 2>/dev/null
-    done
+    if [ "$USE_TPROXY" = "1" ]; then
+        # policy routing for marked traffic -> lo -> PREROUTING TPROXY
+        ip rule add fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE pref 100 || return 1
+        ip route add local 0.0.0.0/0 dev lo table $ROUTE_TABLE || return 1
+        # TPROXY needs relaxed rp_filter
+        for f in /proc/sys/net/ipv4/conf/all/rp_filter /proc/sys/net/ipv4/conf/default/rp_filter /proc/sys/net/ipv4/conf/lo/rp_filter; do
+            [ -w "$f" ] && echo 0 > "$f" 2>/dev/null
+        done
+    fi
 
     ipt -t nat -N BETTBOX_NAT || return 1
     ipt -t nat -N BETTBOX_NAT_P || return 1
@@ -131,7 +148,9 @@ apply_rules_v4() {
     ipt -t nat -A BETTBOX_NAT_P -p udp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
     ipt -t nat -A BETTBOX_NAT_P -p tcp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
     ipt -t nat -A BETTBOX_NAT_P -p tcp --dport 853 -j REJECT --reject-with tcp-reset || return 1
-    ipt -t nat -A BETTBOX_NAT_P -p tcp -j REDIRECT --to-ports $REDIR_PORT || return 1
+    if [ "$HAS_REDIR" = "1" ]; then
+        ipt -t nat -A BETTBOX_NAT_P -p tcp -j REDIRECT --to-ports $REDIR_PORT || return 1
+    fi
     if [ "$ONLY_MODE" = "1" ]; then
         # Allow-list mode: only listed uids enter the proxy. An empty list
         # (or missing xt_owner) means nothing is proxied, never everything.
@@ -145,14 +164,20 @@ apply_rules_v4() {
         ipt -t nat -A BETTBOX_NAT -j BETTBOX_NAT_P || return 1
     fi
     ipt -t nat -I OUTPUT 1 -j BETTBOX_NAT || return 1
-    # daemon binds dual-stack (allow-lan) for IPv6 redirect; keep LAN out
+    # daemon binds dual-stack (allow-lan) for IPv6 redirect; keep LAN out.
+    # Protect only the ports that are actually configured/listening.
+    in_tcp="$DNS_PORT,$MIXED_PORT"
+    [ "$HAS_REDIR" = "1" ] && in_tcp="$REDIR_PORT,$in_tcp"
+    [ "$HAS_TPROXY" = "1" ] && in_tcp="$TPROXY_PORT,$in_tcp"
+    in_udp="$DNS_PORT,$MIXED_PORT"
+    [ "$HAS_TPROXY" = "1" ] && in_udp="$TPROXY_PORT,$in_udp"
     ipt -t filter -N BETTBOX_IN || return 1
     ipt -t filter -A BETTBOX_IN -i lo -j RETURN || return 1
-    ipt -t filter -A BETTBOX_IN -p tcp -m multiport --dports $REDIR_PORT,$TPROXY_PORT,$DNS_PORT,$MIXED_PORT -j DROP || return 1
-    ipt -t filter -A BETTBOX_IN -p udp -m multiport --dports $TPROXY_PORT,$DNS_PORT,$MIXED_PORT -j DROP || return 1
+    ipt -t filter -A BETTBOX_IN -p tcp -m multiport --dports $in_tcp -j DROP || return 1
+    ipt -t filter -A BETTBOX_IN -p udp -m multiport --dports $in_udp -j DROP || return 1
     ipt -t filter -I INPUT 1 -j BETTBOX_IN || return 1
 
-    [ "$ENABLE_UDP_TPROXY" = "1" ] || return 0
+    [ "$USE_TPROXY" = "1" ] || return 0
     ipt -t mangle -N BETTBOX_MANGLE || return 1
     ipt -t mangle -A BETTBOX_MANGLE -m mark --mark $ROUTING_MARK -j RETURN || return 1
     if [ "$HAS_OWNER" = "1" ] && [ -n "$APP_UID" ]; then
@@ -166,12 +191,18 @@ apply_rules_v4() {
     for cidr in $PRIVATE_V4; do
         ipt -t mangle -A BETTBOX_MANGLE -d "$cidr" -j RETURN || return 1
     done
-    # DNS already handled by nat REDIRECT; do not mark it
-    # IMS/VoWiFi and mDNS stay direct (calls / LAN discovery)
+    # DNS already handled by nat REDIRECT; do not mark it.
+    # IMS/VoWiFi and mDNS stay direct (calls / LAN discovery).
     ipt -t mangle -A BETTBOX_MANGLE -p udp -m multiport --dports 500,4500,5353 -j RETURN || return 1
     ipt -t mangle -A BETTBOX_MANGLE -p udp --dport 53 -j RETURN || return 1
+    ipt -t mangle -A BETTBOX_MANGLE -p tcp --dport 53 -j RETURN || return 1
+    ipt -t mangle -A BETTBOX_MANGLE -p tcp --dport 853 -j RETURN || return 1
     ipt -t mangle -N BETTBOX_MANGLE_P || return 1
     ipt -t mangle -A BETTBOX_MANGLE_P -p udp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
+    if [ "$TCP_TPROXY" = "1" ]; then
+        # tproxy-only mode: TCP is taken over by TPROXY as well.
+        ipt -t mangle -A BETTBOX_MANGLE_P -p tcp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
+    fi
     if [ "$ONLY_MODE" = "1" ]; then
         if [ "$HAS_OWNER" = "1" ]; then
             for uid in $ONLY_UIDS; do
@@ -182,19 +213,29 @@ apply_rules_v4() {
     else
         ipt -t mangle -A BETTBOX_MANGLE -j BETTBOX_MANGLE_P || return 1
     fi
-    ipt -t mangle -I OUTPUT 1 -p udp -j BETTBOX_MANGLE || return 1
+    if [ "$TCP_TPROXY" = "1" ]; then
+        ipt -t mangle -I OUTPUT 1 -j BETTBOX_MANGLE || return 1
+    else
+        ipt -t mangle -I OUTPUT 1 -p udp -j BETTBOX_MANGLE || return 1
+    fi
 
     ipt -t mangle -N BETTBOX_PRE || return 1
     ipt -t mangle -A BETTBOX_PRE -p udp -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
         -j TPROXY --on-port $TPROXY_PORT --on-ip 127.0.0.1 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK || return 1
+    if [ "$TCP_TPROXY" = "1" ]; then
+        ipt -t mangle -A BETTBOX_PRE -p tcp -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
+            -j TPROXY --on-port $TPROXY_PORT --on-ip 127.0.0.1 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK || return 1
+    fi
     ipt -t mangle -I PREROUTING 1 -j BETTBOX_PRE || return 1
     return 0
 }
 
 apply_rules_v6() {
     [ "$ENABLE_IPV6" = "1" ] || return 0
-    ip -6 rule add fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE pref 100 || return 1
-    ip -6 route add local ::/0 dev lo table $ROUTE_TABLE || return 1
+    if [ "$USE_TPROXY" = "1" ]; then
+        ip -6 rule add fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE pref 100 || return 1
+        ip -6 route add local ::/0 dev lo table $ROUTE_TABLE || return 1
+    fi
 
     ipt6 -t nat -N BETTBOX_NAT6 || return 1
     ipt6 -t nat -N BETTBOX_NAT6_P || return 1
@@ -202,7 +243,9 @@ apply_rules_v6() {
     ipt6 -t nat -A BETTBOX_NAT6_P -p udp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
     ipt6 -t nat -A BETTBOX_NAT6_P -p tcp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
     ipt6 -t nat -A BETTBOX_NAT6_P -p tcp --dport 853 -j REJECT --reject-with tcp-reset || return 1
-    ipt6 -t nat -A BETTBOX_NAT6_P -p tcp -j REDIRECT --to-ports $REDIR_PORT || return 1
+    if [ "$HAS_REDIR" = "1" ]; then
+        ipt6 -t nat -A BETTBOX_NAT6_P -p tcp -j REDIRECT --to-ports $REDIR_PORT || return 1
+    fi
     if [ "$ONLY_MODE" = "1" ]; then
         if [ "$HAS_OWNER" = "1" ]; then
             for uid in $ONLY_UIDS; do
@@ -214,13 +257,18 @@ apply_rules_v6() {
         ipt6 -t nat -A BETTBOX_NAT6 -j BETTBOX_NAT6_P || return 1
     fi
     ipt6 -t nat -I OUTPUT 1 -j BETTBOX_NAT6 || return 1
+    in_tcp="$DNS_PORT,$MIXED_PORT"
+    [ "$HAS_REDIR" = "1" ] && in_tcp="$REDIR_PORT,$in_tcp"
+    [ "$HAS_TPROXY" = "1" ] && in_tcp="$TPROXY_PORT,$in_tcp"
+    in_udp="$DNS_PORT,$MIXED_PORT"
+    [ "$HAS_TPROXY" = "1" ] && in_udp="$TPROXY_PORT,$in_udp"
     ipt6 -t filter -N BETTBOX_IN6 || return 1
     ipt6 -t filter -A BETTBOX_IN6 -i lo -j RETURN || return 1
-    ipt6 -t filter -A BETTBOX_IN6 -p tcp -m multiport --dports $REDIR_PORT,$TPROXY_PORT,$DNS_PORT,$MIXED_PORT -j DROP || return 1
-    ipt6 -t filter -A BETTBOX_IN6 -p udp -m multiport --dports $TPROXY_PORT,$DNS_PORT,$MIXED_PORT -j DROP || return 1
+    ipt6 -t filter -A BETTBOX_IN6 -p tcp -m multiport --dports $in_tcp -j DROP || return 1
+    ipt6 -t filter -A BETTBOX_IN6 -p udp -m multiport --dports $in_udp -j DROP || return 1
     ipt6 -t filter -I INPUT 1 -j BETTBOX_IN6 || return 1
 
-    [ "$ENABLE_UDP_TPROXY" = "1" ] || return 0
+    [ "$USE_TPROXY" = "1" ] || return 0
     ipt6 -t mangle -N BETTBOX_MANGLE6 || return 1
     ipt6 -t mangle -A BETTBOX_MANGLE6 -m mark --mark $ROUTING_MARK -j RETURN || return 1
     if [ "$HAS_OWNER" = "1" ] && [ -n "$APP_UID" ]; then
@@ -237,8 +285,13 @@ apply_rules_v6() {
     # IMS/VoWiFi and mDNS stay direct (calls / LAN discovery)
     ipt6 -t mangle -A BETTBOX_MANGLE6 -p udp -m multiport --dports 500,4500,5353 -j RETURN || return 1
     ipt6 -t mangle -A BETTBOX_MANGLE6 -p udp --dport 53 -j RETURN || return 1
+    ipt6 -t mangle -A BETTBOX_MANGLE6 -p tcp --dport 53 -j RETURN || return 1
+    ipt6 -t mangle -A BETTBOX_MANGLE6 -p tcp --dport 853 -j RETURN || return 1
     ipt6 -t mangle -N BETTBOX_MANGLE6_P || return 1
     ipt6 -t mangle -A BETTBOX_MANGLE6_P -p udp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
+    if [ "$TCP_TPROXY" = "1" ]; then
+        ipt6 -t mangle -A BETTBOX_MANGLE6_P -p tcp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
+    fi
     if [ "$ONLY_MODE" = "1" ]; then
         if [ "$HAS_OWNER" = "1" ]; then
             for uid in $ONLY_UIDS; do
@@ -249,18 +302,26 @@ apply_rules_v6() {
     else
         ipt6 -t mangle -A BETTBOX_MANGLE6 -j BETTBOX_MANGLE6_P || return 1
     fi
-    ipt6 -t mangle -I OUTPUT 1 -p udp -j BETTBOX_MANGLE6 || return 1
+    if [ "$TCP_TPROXY" = "1" ]; then
+        ipt6 -t mangle -I OUTPUT 1 -j BETTBOX_MANGLE6 || return 1
+    else
+        ipt6 -t mangle -I OUTPUT 1 -p udp -j BETTBOX_MANGLE6 || return 1
+    fi
 
     ipt6 -t mangle -N BETTBOX_PRE6 || return 1
     ipt6 -t mangle -A BETTBOX_PRE6 -p udp -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
         -j TPROXY --on-port $TPROXY_PORT --on-ip ::1 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK || return 1
+    if [ "$TCP_TPROXY" = "1" ]; then
+        ipt6 -t mangle -A BETTBOX_PRE6 -p tcp -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
+            -j TPROXY --on-port $TPROXY_PORT --on-ip ::1 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK || return 1
+    fi
     ipt6 -t mangle -I PREROUTING 1 -j BETTBOX_PRE6 || return 1
     return 0
 }
 
 rules_present() {
     ipt -t nat -C OUTPUT -j BETTBOX_NAT || return 1
-    [ "$ENABLE_UDP_TPROXY" = "1" ] || return 0
+    [ "$USE_TPROXY" = "1" ] || return 0
     ipt -t mangle -C PREROUTING -j BETTBOX_PRE
 }
 
@@ -278,7 +339,11 @@ start_daemon() {
         return 1
     fi
     # Port precheck: refuse to fight another process for our ports.
-    for port in $REDIR_PORT $TPROXY_PORT $DNS_PORT; do
+    # Only configured ports (>0) plus DNS are checked.
+    check_ports="$DNS_PORT"
+    [ "$HAS_REDIR" = "1" ] && check_ports="$REDIR_PORT $check_ports"
+    [ "$HAS_TPROXY" = "1" ] && check_ports="$TPROXY_PORT $check_ports"
+    for port in $check_ports; do
         hex=$(printf '%04X' $port)
         if grep -qiE ":$hex [0-9A-F]+:[0-9A-F]+ 0A" /proc/net/tcp /proc/net/tcp6 2>/dev/null \
             || grep -qi ":$hex " /proc/net/udp /proc/net/udp6 2>/dev/null; then
@@ -298,14 +363,17 @@ start_daemon() {
     i=0
     while [ $i -lt 50 ]; do
         daemon_alive || { log "ERROR: daemon exited early, see $LOG_FILE"; return 1; }
-        # redir/tproxy listeners up? /proc/net/tcp{,6} state 0A = LISTEN
-        if grep -qi ":$(printf '%04X' $REDIR_PORT) " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+        # Configured listener up? /proc/net/tcp{,6} state 0A = LISTEN.
+        # Redir listens on TCP; tproxy-only mode listens on tproxy-port.
+        listen_port=$REDIR_PORT
+        [ "$HAS_REDIR" = "1" ] || listen_port=$TPROXY_PORT
+        if grep -qi ":$(printf '%04X' $listen_port) " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
             log "daemon started pid=$(daemon_pid)"
             return 0
         fi
         i=$((i + 1)); sleep 0.2 2>/dev/null || sleep 1
     done
-    log "ERROR: daemon did not open redir port $REDIR_PORT in time"
+    log "ERROR: daemon did not open configured port $listen_port in time"
     return 1
 }
 
@@ -350,18 +418,57 @@ rotate_log() {
     done
 }
 
+# Signature of the current network attachment: default routes plus
+# global addresses. Compared by the watchdog so Wi-Fi/mobile switches
+# rewrite the iptables rules without a manual restart.
+net_signature() {
+    {
+        ip route show default 2>/dev/null
+        ip -6 route show default 2>/dev/null
+        ip -o addr show scope global 2>/dev/null | awk '{print $2, $4}'
+    } | sort | cksum 2>/dev/null | awk '{print $1"-"$2}'
+}
+
 cmd_watchdog() {
     # Crash recovery: while the user wants the proxy on, keep daemon+rules up.
+    # Also network-change aware: when the default route / local IPs
+    # change (Wi-Fi <-> mobile, reconnect), rewrite the rules in place.
+    last_net_sig=$(net_signature)
     while [ -f "$BASE/run/desired" ]; do
         rotate_log
         sleep 10
         [ -f "$BASE/run/desired" ] || break
+        if [ "$HAS_REDIR" = "0" ] && [ "$HAS_TPROXY" = "0" ]; then
+            event "FAILED: watchdog: no redir-port/tproxy-port in config, clearing rules and stopping watchdog"
+            log "ERROR: no redir-port/tproxy-port in config; no rules written"
+            clear_rules
+            rm -f "$BASE/run/desired"
+            return 1
+        fi
         if [ ! -x "$BIN" ]; then
             event "FAILED: watchdog: core $BIN missing, clearing rules and stopping watchdog"
             log "ERROR: core $BIN missing, clearing rules"
             clear_rules
             rm -f "$BASE/run/desired"
             return 1
+        fi
+        net_sig=$(net_signature)
+        if [ -n "$net_sig" ] && [ "$net_sig" != "$last_net_sig" ]; then
+            last_net_sig=$net_sig
+            if daemon_alive; then
+                event "watchdog: network changed (default route/local IP), rewriting iptables rules"
+                log "watchdog: network changed, rewriting rules"
+                clear_rules
+                if apply_rules_v4; then
+                    apply_rules_v6 || log "watchdog: IPv6 rules failed after network change"
+                    event "watchdog: rules rewritten after network change"
+                else
+                    event "FAILED: watchdog: rules rewrite after network change failed, will retry"
+                    log "watchdog: rules rewrite failed, retry in 10s"
+                    clear_rules
+                fi
+                continue
+            fi
         fi
         if ! daemon_alive || ! rules_present; then
             event "watchdog: daemon/rules down, restarting"
@@ -393,6 +500,28 @@ cmd_start() {
         log "ERROR: $BIN missing or not executable; no rules written"
         return 1
     fi
+    if [ "$HAS_REDIR" = "0" ] && [ "$HAS_TPROXY" = "0" ]; then
+        # No ports in the user's config: never invent ports and never
+        # write rules that would black-hole traffic.
+        event "FAILED: no redir-port/tproxy-port in config (or both 0); add them to the config top level. No iptables rules written."
+        log "ERROR: no redir-port/tproxy-port in config; no rules written"
+        return 1
+    fi
+    if [ "$HAS_REDIR" = "0" ] && [ "$USE_TPROXY" = "0" ]; then
+        event "FAILED: tproxy-only mode (tproxy-port=$TPROXY_PORT) but kernel TPROXY target unavailable; add redir-port to the config. No iptables rules written."
+        log "ERROR: tproxy-only mode but TPROXY unavailable; no rules written"
+        return 1
+    fi
+    if [ "$HAS_TPROXY" = "0" ]; then
+        event "WARN: only redir-port=$REDIR_PORT configured: TCP+DNS proxied, UDP goes direct"
+        log "WARN: redir-only mode: UDP direct"
+    elif [ "$HAS_REDIR" = "0" ]; then
+        event "WARN: only tproxy-port=$TPROXY_PORT configured: TCP+UDP via TPROXY"
+        log "WARN: tproxy-only mode: TCP+UDP via TPROXY"
+    elif [ "$USE_TPROXY" = "0" ]; then
+        event "WARN: kernel TPROXY unavailable: TCP via redir-port=$REDIR_PORT, UDP goes direct"
+        log "WARN: TPROXY unavailable: UDP direct"
+    fi
     clear_rules
     echo "STAGE:startingDaemon"
     start_daemon || { event "FAILED: daemon start failed (see logs/mihomo.log)"; clear_rules; return 1; }
@@ -410,6 +539,7 @@ cmd_start() {
         # remove any partial v6 chains
         while ipt6 -t nat -C OUTPUT -j BETTBOX_NAT6; do ipt6 -t nat -D OUTPUT -j BETTBOX_NAT6; done
         while ipt6 -t mangle -C OUTPUT -p udp -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -p udp -j BETTBOX_MANGLE6; done
+    while ipt6 -t mangle -C OUTPUT -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -j BETTBOX_MANGLE6; done
         while ipt6 -t mangle -C PREROUTING -j BETTBOX_PRE6; do ipt6 -t mangle -D PREROUTING -j BETTBOX_PRE6; done
         while ipt6 -t filter -C INPUT -j BETTBOX_IN6; do ipt6 -t filter -D INPUT -j BETTBOX_IN6; done
         ipt6 -t filter -F BETTBOX_IN6; ipt6 -t filter -X BETTBOX_IN6
@@ -420,8 +550,15 @@ cmd_start() {
         ipt6 -t mangle -F BETTBOX_PRE6; ipt6 -t mangle -X BETTBOX_PRE6
     fi
     start_watchdog
-    event "rules applied: TCP->$REDIR_PORT UDP-TPROXY->$TPROXY_PORT DNS->$DNS_PORT pid=$(daemon_pid)"
-    log "transparent proxy up: tcp->$REDIR_PORT udp-tproxy->$TPROXY_PORT dns->$DNS_PORT"
+    if [ "$HAS_REDIR" = "1" ] && [ "$USE_TPROXY" = "1" ]; then
+        mode_desc="TCP->$REDIR_PORT REDIRECT UDP->$TPROXY_PORT TPROXY"
+    elif [ "$HAS_REDIR" = "1" ]; then
+        mode_desc="TCP->$REDIR_PORT REDIRECT UDP direct"
+    else
+        mode_desc="TCP+UDP->$TPROXY_PORT TPROXY"
+    fi
+    event "rules applied: $mode_desc DNS->$DNS_PORT pid=$(daemon_pid)"
+    log "transparent proxy up: $mode_desc dns->$DNS_PORT"
     echo "RUNNING $(daemon_pid)"
     return 0
 }
@@ -455,6 +592,11 @@ cmd_boot() {
     # Called from /data/adb/service.d/bettbox.sh (late_start service).
     event "boot autostart triggered (service.d)"
     [ -f "$AUTOSTART_FLAG" ] || { event "autostart flag off, skip"; log "autostart flag off, skip"; return 0; }
+    if [ "$HAS_REDIR" = "0" ] && [ "$HAS_TPROXY" = "0" ]; then
+        event "FAILED: boot autostart: no redir-port/tproxy-port in config (or both 0); add them to the config top level. No iptables rules written."
+        log "ERROR: boot autostart: no redir-port/tproxy-port in config; no rules written"
+        return 1
+    fi
     if [ ! -x "$BIN" ]; then
         event "FAILED: boot autostart: core $BIN missing or not executable; open the app to download/import it. No iptables rules written."
         log "ERROR: boot autostart: $BIN missing; no rules written"
@@ -478,6 +620,7 @@ cmd_boot() {
 
 cmd_check() {
     echo "uid=$(id -u)"
+    echo "redir-port=$REDIR_PORT tproxy-port=$TPROXY_PORT dns-port=$DNS_PORT"
     echo "iptables=$(command -v iptables || echo missing)"
     echo "ip6tables=$(command -v ip6tables || echo missing)"
     ipt -t mangle -N BETTBOX_PROBE && echo "mangle=ok" || echo "mangle=fail"
@@ -506,6 +649,11 @@ cmd_rules() {
     # Reapply iptables from current proxy.conf without touching the
     # daemon (config hot-reload path: access lists / IPv6 / mixed port).
     daemon_alive || { echo "RULES_SKIP daemon not running"; return 0; }
+    if [ "$HAS_REDIR" = "0" ] && [ "$HAS_TPROXY" = "0" ]; then
+        event "FAILED: rules reapply: no redir-port/tproxy-port in config; keeping existing rules"
+        echo "RULES_FAIL no redir-port/tproxy-port in config"
+        return 1
+    fi
     clear_rules
     if ! apply_rules_v4; then
         event "FAILED: rules reapply v4 failed"

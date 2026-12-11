@@ -765,10 +765,14 @@ class _PortDialogState extends ConsumerState<_PortDialog> {
       text: transparent ? '0' : vm5.c.toString(),
     );
     _redirPortController = TextEditingController(
-      text: transparent ? '${RootProxy.redirPort}' : vm5.d.toString(),
+      text: transparent && vm5.d <= 0
+          ? '${RootProxy.detectedRedirPort}'
+          : vm5.d.toString(),
     );
     _tProxyPortController = TextEditingController(
-      text: transparent ? '${RootProxy.tproxyPort}' : vm5.e.toString(),
+      text: transparent && vm5.e <= 0
+          ? '${RootProxy.detectedTproxyPort}'
+          : vm5.e.toString(),
     );
     _externalControllerPortController = TextEditingController(
       text: RootProxy.enabledCached
@@ -914,9 +918,9 @@ class _PortDialogState extends ConsumerState<_PortDialog> {
                         );
                       }
                       if (RootProxy.enabledCached &&
-                          const {
-                            RootProxy.redirPort,
-                            RootProxy.tproxyPort,
+                          {
+                            RootProxy.detectedRedirPort,
+                            RootProxy.detectedTproxyPort,
                             RootProxy.dnsPort,
                             RootProxy.controllerPort,
                           }.contains(port)) {

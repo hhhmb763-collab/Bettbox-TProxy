@@ -220,7 +220,7 @@ jobs:
 
             - Android arm64 release APK，包名 `io.github.hhhmb763collab.bettboxtproxy`，与官方 Bettbox 可共存安装，数据不互通，需重新导入配置。
             - **APK 不含 Mihomo 核心**：首次使用透明代理时，App 内弹窗选择「下载核心」（最新版 arm64）或「导入本地文件」（本地 Mihomo arm64 二进制/.gz），安装到 `/data/adb/bettbox/mihomo`；不会静默自动下载，自动更新仅在已有核心时生效。
-            - Root 透明代理：TCP→9797 REDIRECT，UDP→9898 TPROXY，DNS 劫持 1053；守护进程 root 独立运行，划掉后台不停止。
+            - Root 透明代理：端口从配置 redir-port/tproxy-port 识别（不写死），TCP REDIRECT、UDP TPROXY、DNS 劫持 1053；只写一个只接管对应流量，两个都没写会弹窗提醒且不写规则。守护进程 root 独立运行，划掉后台不停止。
             - 设置内可开开机自启动（/data/adb/service.d/bettbox.sh）与 Mihomo 内核管理/更新/导入/删除。
             - 首次启动请在 KernelSU/Magisk 给本 App 授权 root，并关闭系统「私人 DNS」。
             - clash:// 深链两个 App 会同时响应，属正常现象。

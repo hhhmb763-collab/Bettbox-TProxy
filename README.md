@@ -13,11 +13,11 @@
 在「设置 → Root 透明代理」开启后，启动代理不再走 VpnService TUN，而是：
 
 - Mihomo 以 root 守护进程独立运行于 `/data/adb/bettbox/`，**划掉后台不停止**；App 只做界面与控制（external-controller 127.0.0.1:9090 + secret）。
-- TCP → iptables REDIRECT 到 `redir-port: 9797`
-- UDP → MARK + 策略路由 + TPROXY 到 `tproxy-port: 9898`
+- 端口从你的配置识别，不写死：TCP → iptables REDIRECT 到配置的 `redir-port`，UDP → MARK + 策略路由 + TPROXY 到配置的 `tproxy-port`。只写 `redir-port` 时只接管 TCP+DNS（UDP 直连，启动时提醒）；只写 `tproxy-port` 时 TCP+UDP 都走 TPROXY；两个都没写（或为 0）时弹窗提醒添加且不启动、不写规则。
 - DNS → 53 劫持到 Mihomo DNS `1053`；私人 DNS（DoT 853）被拒绝以便回退，请在系统设置关闭「私人 DNS」。
 - 访问控制名单转 uid-owner 规则（绕行 / 仅代理选中）；局域网、私有网段、IMS/VoWiFi、mDNS 直连。
-- 看门狗自动拉起崩溃的守护进程并自检规则；停止时清干净全部规则。
+- 看门狗自动拉起崩溃的守护进程并自检规则；网络变化（切 Wi-Fi/流量、重连导致默认路由/本地 IP 变化）时自动重写 iptables 规则并写启动日志，无需手动重启；停止时清干净全部规则。
+- 热点共享（FORWARD/tethering）流量接管本版未做，列为后续计划。
 
 首页可添加「启动日志」组件，查看守护进程启停/自启/规则/内核更新事件。
 
@@ -38,7 +38,7 @@
 
 1. 首次启动在 KernelSU/Magisk 给本 App 授权 root，并按弹窗下载核心或导入本地 arm64 二进制（APK 不含核心）。
 2. 关闭系统「私人 DNS」。
-3. 配置里保留 `redir-port: 9797`、`tproxy-port: 9898`（导出守护配置时会强制这两个端口）。
+3. 配置顶层写好 `redir-port` / `tproxy-port`（示例：`redir-port: 12345`、`tproxy-port: 12346`，端口自选未被占用的即可）；导出守护配置时保留原值，App 与脚本按识别到的实际端口写规则。
 4. 卸载 App 不会删除 `/data/adb/bettbox` 与 service.d 脚本；先在设置里用「完全清理」，或手动删除。
 
 ## 构建

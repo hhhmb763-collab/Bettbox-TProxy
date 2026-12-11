@@ -10,12 +10,12 @@ App (Flutter/Kotlin, 普通 uid)
   ├─ su 安装文件到 /data/adb/bettbox/（脚本、config.yaml、proxy.conf、geodata、providers；核心二进制不随 APK 内置，由用户下载/导入到 mihomo）
   └─ 控制：external-controller 127.0.0.1:9090 + secret；节点切换 PUT /proxies/{group}
 Root 守护进程 (mihomo arm64, setsid 脱离 App 进程组)
-  ├─ TCP  : nat OUTPUT REDIRECT        → redir-port 9797
-  ├─ UDP  : mangle OUTPUT MARK 1/1 → ip rule table 100 → lo → mangle PREROUTING TPROXY → tproxy-port 9898
+  ├─ TCP  : nat OUTPUT REDIRECT        → 配置 redir-port（识别，不写死）
+  ├─ UDP  : mangle OUTPUT MARK 1/1 → ip rule table 100 → lo → mangle PREROUTING TPROXY → 配置 tproxy-port
   ├─ DNS  : nat OUTPUT REDIRECT 53     → dns listen 1053；TCP 853 REJECT（私人 DNS 回退）
   ├─ 豁免 : routing-mark 666（守护出站，非 uid 0）、App uid、访问控制名单 uid、私有网段、IMS/VoWiFi(500/4500)、mDNS(5353)
-  ├─ INPUT 防护链：非 lo 接口访问 9797/9898/1053/mixed-port 一律 DROP（守护双栈绑定但不对局域网开放）
-  ├─ 看门狗：每 10s 检查守护进程+规则，崩溃自动拉起；日志 >5MB 轮转
+  ├─ INPUT 防护链：非 lo 接口访问识别到的 redir/tproxy 端口、1053、mixed-port 一律 DROP（守护双栈绑定但不对局域网开放）
+  ├─ 看门狗：每 10s 检查守护进程+规则，崩溃自动拉起；轮询默认路由+全局地址签名，网络变化（切 Wi-Fi/流量）时自动重写规则并写 startup.log；日志 >5MB 轮转
   └─ IPv6：ip6tables 同构规则（nat REDIRECT + MARK/TPROXY）；失败时告警降级（v6 可能直连泄漏）
 开机自启：/data/adb/service.d/bettbox.sh → bettbox-proxy.sh boot（等 boot_completed 与默认路由，查 autostart 标志，防重复）
 ```
@@ -41,9 +41,13 @@ Root 守护进程 (mihomo arm64, setsid 脱离 App 进程组)
 
 ## 守护配置强制项（导出时改写）
 
-`redir-port: 9797`、`tproxy-port: 9898`（覆盖 Bettbox patch 层默认 0 清零问题）、`tun.enable: false`、`dns.listen: 0.0.0.0:1053`、`external-controller: 127.0.0.1:9090` + 随机 secret、`routing-mark: 666`、`allow-lan: true` + `bind-address: '*'`（为 IPv6 REDIRECT 双栈监听，靠 INPUT 防护链不对局域网开放）、`external-ui: ''`、`profile.store-selected: true`、无 sniffer 时注入默认 sniffer、与固定端口冲突的 `listeners` 块移除、App home 路径改写为 `/data/adb/bettbox/home` 并同步 geodata/providers/cache.db。mixed-port 保留开启（内核更新下载走它）。
+`redir-port`/`tproxy-port` 保留用户配置原值（App 端口设置 >0 时以设置为准，否则透传 profile 顶层值，修复 patch 层默认 0 清零；从不写死/编端口）、`tun.enable: false`、`dns.listen: 0.0.0.0:1053`、`external-controller: 127.0.0.1:9090` + 随机 secret、`routing-mark: 666`、`allow-lan: true` + `bind-address: '*'`（为 IPv6 REDIRECT 双栈监听，靠 INPUT 防护链不对局域网开放）、`external-ui: ''`、`profile.store-selected: true`、无 sniffer 时注入默认 sniffer、与固定端口冲突的 `listeners` 块移除、App home 路径改写为 `/data/adb/bettbox/home` 并同步 geodata/providers/cache.db。mixed-port 保留开启（内核更新下载走它）。
 
 订阅更新/切换配置/改设置后（syncColdStart 路径）自动同步新配置并 PUT /configs 热重载，失败则重启守护进程。节点选择经 controller 同步且 store-selected 持久化到守护 home 的 cache.db。
+
+## 端口识别（不写死）
+
+`detectRootProxyPorts()`：App 端口设置（patch 层）>0 时以设置为准，否则读当前 profile YAML 顶层 `redir-port`/`tproxy-port` 透传；守护配置导出保留原值，最终端口经 proxy.conf（REDIR_PORT/TPROXY_PORT，0=未配置）传给脚本，脚本据此派生模式：双端口=TCP REDIRECT+UDP TPROXY；仅 redir=TCP+DNS、UDP 直连（启动提醒+startup.log WARN）；仅 tproxy=TCP+UDP 都 MARK+TPROXY（DNS 仍 nat 劫持 1053 且不被 mark）；两个都缺失/为 0=启动弹窗给示例提醒、不启动、不写规则，脚本 start/boot/watchdog/rules 同样守卫并写 startup.log。冲突校验按识别到的实际端口：redir==tproxy、与 mixed/DNS(1053)/controller(9090) 冲突、超出 1-65535 均弹窗报错不启动。设置页副标题、端口对话框、启动成功提示、失败文案均显示实际识别端口。
 
 ## 透明代理日志页
 
@@ -73,7 +77,7 @@ APK 不打包 Mihomo 核心（移除 `mihomo-arm64.gz` 约 21MB 资产 + 版本�
 ## 已知限制 / 降级
 
 - 流量统计/连接列表/日志页仍是内嵌内核数据源，透明模式下无数据（守护 controller 客户端已备 `trafficSample()`，UI 未接）。
-- 热点共享（FORWARD）流量不接管。
+- 热点共享（FORWARD/tethering）流量本版不接管，后续计划。
 - IPv6 依赖内核 ip6tables nat/TPROXY；不支持时告警降级，v6 可能直连。
 - 内核无 TPROXY target 时降级为仅 TCP+DNS（UDP 直连）；无 xt_owner 时分应用名单忽略。启动前 probe 并明确告警，不静默断网。
 - 分身/工作资料 uid 与主用户不同，访问控制名单按主用户 uid 解析。
@@ -86,14 +90,14 @@ APK 不打包 Mihomo 核心（移除 `mihomo-arm64.gz` 约 21MB 资产 + 版本�
 ## 验证情况
 
 - 脚本 dry-run（mock iptables/ip + 假守护进程）：start/status/stop/check 均通过，规则调用序列核对（owner 豁免、DNS/TCP REDIRECT、UDP MARK→TPROXY、v6 同构）。
-- 守护配置用官方 Mihomo v1.19.34（linux-amd64 同版本）`-t` 校验通过；实跑确认 9797/1053/7890 双栈监听、controller 127.0.0.1:9090 + secret 可用；非 root 时 TPROXY 监听报 operation not permitted，印证必须 root 守护进程。
+- 守护配置用官方 Mihomo v1.19.34（linux-amd64 同版本）`-t` 校验通过；实跑确认 redir/DNS/mixed 双栈监听、controller 127.0.0.1:9090 + secret 可用；非 root 时 TPROXY 监听报 operation not permitted，印证必须 root 守护进程。
 - 核心不内置：导入时校验 ELF64 arm64；下载资产为 MetaCubeX 官方 android-arm64-v8 构建。
 - 未做：本地 Flutter 构建（本机内存不足，云端 Actions 构建为准）；真机 root/iptables 行为。
 - CI：`.github/workflows/build.yaml` 在 tag `v*` 时构建 release arm64 APK 并发布 Release（签名 Secrets 注入）；pub/Gradle/Android NDK+CMake/Go/Rust 均有 actions/cache（key 含对应依赖文件 hash），签名步骤在缓存之后且不进缓存；打包时校验 APK 不含核心资产。
 
 ## 真机测试步骤（Ace 5）
 
-1. 安装 APK（与官方版共存），导入配置（保留 redir-port: 9797 / tproxy-port: 9898），关闭系统「私人 DNS」。
+1. 安装 APK（与官方版共存），导入配置（顶层写好 redir-port / tproxy-port，示例 12345/12346），关闭系统「私人 DNS」。
 2. 设置 → Root 环境检测：确认 `tproxy=ok`、`xt_owner=ok`、`ip6_nat=ok`；KernelSU 给本 App 授权 root。
 3. 开「Root 透明代理」，回首页启动；浏览器查 IP 应走节点，UDP 应用（游戏/QUIC）应通，DNS 无泄漏。
 4. 划掉后台、强行停止 App：代理应继续；重开 App 首页应显示运行中；磁贴点停后网络恢复直连。

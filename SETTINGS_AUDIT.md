@@ -17,7 +17,7 @@
 | 访问控制名单变更可能不同步（哈希只算 YAML）；哈希在重载成功前记录，失败永不重试 | b/d | 同步哈希纳入 bypass/only 名单、IPv6、mixed-port、访问控制开关/模式；成功后才记录 |
 | 开机自启/划掉后台后运行标志为假，同步直接返回；守护停但自启开时改配置不落盘，开机用旧配置 | b/d | 同步时查真实 `isRunning`；运行中或自启开启都同步到 `/data/adb/bettbox` |
 | 冷启动首页显示已停止、点启动会重启运行中的守护 | b | 前台冷启动路径始终 `syncVpnState()` 对齐守护状态 |
-| INPUT 防护只覆盖固定端口+mixed：HTTP/SOCKS 端口、tunnel、listeners 可双栈暴露局域网 | d | 守护导出强制 `port:0`、`socks-port:0`、清空 tunnels 与全部 listeners；mixed-port 与 9797/9898/1053/9090 冲突或为 0 时回退 7890 |
+| INPUT 防护只覆盖固定端口+mixed：HTTP/SOCKS 端口、tunnel、listeners 可双栈暴露局域网 | d | 守护导出强制 `port:0`、`socks-port:0`、清空 tunnels 与全部 listeners；mixed-port 与识别到的 redir/tproxy 端口、1053、9090 冲突时弹窗报错不启动 |
 | DNS 覆写关且配置 DNS 关/监听非 1053 时 53→1053 黑洞 | d | 守护导出强制 DNS `enable:true`、`listen:0.0.0.0:1053`；透明模式隐藏 DNS 状态/监听开关 |
 | fake-ip 网段与私网直连 CIDR 重叠 → fake IP 直连泄漏 | d | 导出时消毒：重叠回退 `198.18.0.1/15`，fake-ip-range6 ULA/链路本地回退 `2001:2::1/48` |
 | 模式切换孤儿：运行中关透明模式守护残留；开透明时 VPN 残留；service.d 与模式开关脱节 | d | 切换前先停当前引擎；关透明同时移除自启；开自启自动先开透明模式；同页 VPN 项即时显隐 |
@@ -31,7 +31,7 @@
 | 代理 provider 手动更新、geodata 手动同步不推守护；geodata 拷贝漏 `*.metadb`/`*.7z` | b | 更新后强制同步守护；拷贝 glob 补齐 |
 | 智能自动启停 Kotlin 侧无透明守卫，残留状态可误停/误恢复 VPN | d | `SmartAutoStop.evaluate` 透明模式直接返回 |
 | NTP `write-to-system` 可被配置带入，root 守护改系统时钟 | d | 导出强制 `write-to-system:false` |
-| 端口对话框透明模式显示 patch 值（redir/tproxy 被 patch 层清零）误导；mixed 可填固定端口冲突 | b/d | 显示固定值 0/0/9797/9898/9090 并禁用编辑；mixed 校验拒绝固定端口 |
+| 端口对话框透明模式显示 patch 值（redir/tproxy 被 patch 层清零）误导；mixed 可填固定端口冲突 | b/d | 显示识别到的实际端口（patch 设置优先、否则 profile 值）；mixed 校验拒绝与识别端口/DNS/controller 冲突 |
 | allow-lan / external-controller 开关透明模式误导（守护强制双栈+回环+随机密钥） | c | 透明模式隐藏 |
 | 网络设置页（VPN/TUN）透明模式整页无效 | c | 替换为说明页，指向其他设置 |
 | 自动启动（VPN 开机拉起）、流量统计开关透明模式误导 | c | 透明模式隐藏 |
@@ -77,4 +77,4 @@
 5. 订阅自动更新、内核自动更新都依赖 App 被打开；划掉后台期间不执行。
 6. Overlay 节点（Tailscale/ZeroTier 等）在 App 进程运行，划掉后台后守护到 overlay 出口的流量会断。
 7. Age/脚本配置明文落守护目录；config.yaml 文件权限建议后续收紧为 600。
-8. 真机必验：root 环境检查（tproxy/xt_owner/ip6_nat）、9797/9898 实际监听、UDP/QUIC、DNS 泄漏、划掉后台/强停后继续代理、service.d 重启自启与关闭后不自启、PROCESS-NAME 规则、IPv6 泄漏、VoWiFi/IMS、 captive portal、切网、未解锁开机、系统私人 DNS 关闭、完全清理后规则与 `/data/adb/bettbox` 与 service.d 脚本全清。
+8. 真机必验：root 环境检查（tproxy/xt_owner/ip6_nat）、识别到的 redir/tproxy 端口实际监听、UDP/QUIC、DNS 泄漏、划掉后台/强停后继续代理、service.d 重启自启与关闭后不自启、PROCESS-NAME 规则、IPv6 泄漏、VoWiFi/IMS、 captive portal、切网、未解锁开机、系统私人 DNS 关闭、完全清理后规则与 `/data/adb/bettbox` 与 service.d 脚本全清。

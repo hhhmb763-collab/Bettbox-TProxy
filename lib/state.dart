@@ -497,34 +497,104 @@ class GlobalState {
     };
   }
 
+  /// Recognize redir-port / tproxy-port from the user's config: the
+  /// App port settings (patch layer) win when set (>0), otherwise the
+  /// current profile YAML's top-level values pass through untouched.
+  /// Ports are never invented here; 0 means "not configured".
+  Future<({int redir, int tproxy})> detectRootProxyPorts() async {
+    final patch = config.patchClashConfig;
+    var redir = patch.redirPort;
+    var tproxy = patch.tproxyPort;
+    if (redir <= 0 || tproxy <= 0) {
+      final profile = config.currentProfile;
+      if (profile != null) {
+        try {
+          final path = await appPath.getProfilePath(profile.id);
+          final yaml = await File(path).readAsString();
+          final fromProfile = RootProxy.parsePorts(yaml);
+          if (redir <= 0) redir = fromProfile.redir;
+          if (tproxy <= 0) tproxy = fromProfile.tproxy;
+        } catch (e) {
+          commonPrint.warn(
+            'Read profile ports failed: $e',
+            module: 'RootProxy',
+          );
+        }
+      }
+    }
+    RootProxy.detectedRedirPort = redir;
+    RootProxy.detectedTproxyPort = tproxy;
+    return (redir: redir, tproxy: tproxy);
+  }
+
+  /// Validate recognized ports against each other and the fixed
+  /// mixed/DNS/controller ports. Returns a user-facing error or null.
+  String? rootProxyPortConflict(
+    ({int redir, int tproxy}) ports,
+    int mixedPort,
+    bool zh,
+  ) {
+    String t(String zhText, String enText) => zh ? zhText : enText;
+    for (final (name, port) in [
+      ('redir-port', ports.redir),
+      ('tproxy-port', ports.tproxy),
+    ]) {
+      if (port < 0 || port > 65535) {
+        return t(
+          '配置中的 $name=$port 不是有效端口（1-65535），请修改配置后重试。透明代理未启动，未写任何规则。',
+          '$name=$port in the config is not a valid port (1-65535). Fix the config and retry; nothing was started and no rules were written.',
+        );
+      }
+    }
+    if (ports.redir > 0 && ports.redir == ports.tproxy) {
+      return t(
+        '配置中 redir-port 与 tproxy-port 都是 ${ports.redir}，冲突。请改成两个不同端口后重试。透明代理未启动，未写任何规则。',
+        'redir-port and tproxy-port are both ${ports.redir} in the config. Use two different ports and retry; nothing was started and no rules were written.',
+      );
+    }
+    final fixed = <String, int>{
+      'mixed-port': mixedPort,
+      'DNS': RootProxy.dnsPort,
+      'external-controller': RootProxy.controllerPort,
+    };
+    for (final (name, port) in [
+      ('redir-port', ports.redir),
+      ('tproxy-port', ports.tproxy),
+    ]) {
+      if (port <= 0) continue;
+      for (final entry in fixed.entries) {
+        if (port == entry.value) {
+          return t(
+            '配置中 $name=$port 与 ${entry.key} 端口冲突，请修改后重试。透明代理未启动，未写任何规则。',
+            '$name=$port in the config conflicts with the ${entry.key} port. Change one of them and retry; nothing was started and no rules were written.',
+          );
+        }
+      }
+    }
+    return null;
+  }
+
   /// Build the daemon config from the current profile through the normal
-  /// patch pipeline, forcing transparent-proxy requirements:
-  /// redir 9797 / tproxy 9898, tun off, DNS listen 1053, controller
-  /// loopback+secret, routing-mark for daemon-traffic exemption,
-  /// mixed-port kept for kernel-update downloads, provider/geodata paths
-  /// rewritten under /data/adb/bettbox.
+  /// patch pipeline, forcing transparent-proxy requirements while
+  /// preserving the user's own redir-port/tproxy-port values (recognized
+  /// by [detectRootProxyPorts], never hardcoded): tun off, DNS listen
+  /// 1053, controller loopback+secret, routing-mark for daemon-traffic
+  /// exemption, mixed-port kept for kernel-update downloads,
+  /// provider/geodata paths rewritten under /data/adb/bettbox.
   Future<String> buildRootProxyConfigYaml() async {
     final patch = config.patchClashConfig;
-    const fixedPorts = {
-      RootProxy.redirPort,
-      RootProxy.tproxyPort,
-      RootProxy.dnsPort,
-      RootProxy.controllerPort,
-    };
+    final ports = await detectRootProxyPorts();
     final daemonPatch = patch
         .copyWith(
-          redirPort: RootProxy.redirPort,
-          tproxyPort: RootProxy.tproxyPort,
+          redirPort: ports.redir,
+          tproxyPort: ports.tproxy,
           // HTTP/SOCKS listeners and tunnel forwards are not protected by
           // the INPUT chain; the daemon binds dual-stack, so keep them off
           // in transparent mode (mixed-port stays for local downloads).
           port: 0,
           socksPort: 0,
           tunnels: const [],
-          mixedPort:
-              patch.mixedPort > 0 && !fixedPorts.contains(patch.mixedPort)
-              ? patch.mixedPort
-              : 7890,
+          mixedPort: patch.mixedPort > 0 ? patch.mixedPort : 7890,
           // Kernel update downloads via 127.0.0.1:mixed without
           // credentials; loopback must stay exempt from authentication.
           skipAuthPrefixes: {
@@ -545,11 +615,15 @@ class GlobalState {
     var yaml = await clashCore.getRuntimeConfig(params);
     final homeDir = await appPath.homeDirPath;
     yaml = yaml.replaceAll(homeDir, '/data/adb/bettbox/home');
-    yaml = _forceDaemonYaml(yaml, await RootProxy.secret);
+    yaml = _forceDaemonYaml(yaml, await RootProxy.secret, ports);
     return yaml;
   }
 
-  String _forceDaemonYaml(String yaml, String secret) {
+  String _forceDaemonYaml(
+    String yaml,
+    String secret,
+    ({int redir, int tproxy}) ports,
+  ) {
     var out = yaml;
     String setTop(String key, String value) {
       final re = RegExp('^${RegExp.escape(key)}:.*\$', multiLine: true);
@@ -559,8 +633,10 @@ class GlobalState {
       return '$key: $value\n$out';
     }
 
-    out = setTop('redir-port', '${RootProxy.redirPort}');
-    out = setTop('tproxy-port', '${RootProxy.tproxyPort}');
+    // Preserve the user's recognized ports verbatim (0 = that mode is
+    // not configured); the script derives its rules from these values.
+    out = setTop('redir-port', '${ports.redir}');
+    out = setTop('tproxy-port', '${ports.tproxy}');
     out = setTop('allow-lan', 'true');
     out = setTop('bind-address', "'*'");
     out = setTop(
@@ -820,6 +896,14 @@ class GlobalState {
       // Also sync when stopped but autostart is on, so the next boot
       // does not come up with a stale config/access list.
       if (!running && !await RootProxy.autostart) return;
+      final ports = await detectRootProxyPorts();
+      if (ports.redir <= 0 && ports.tproxy <= 0) {
+        commonPrint.warn(
+          'Config has no redir-port/tproxy-port; skipping daemon config sync',
+          module: 'RootProxy',
+        );
+        return;
+      }
       final yaml = await buildRootProxyConfigYaml();
       final lists = rootProxyAccessLists();
       final hash = _rootProxySyncHash(yaml, lists);
@@ -867,6 +951,39 @@ class GlobalState {
       final mixedPort = config.patchClashConfig.mixedPort > 0
           ? config.patchClashConfig.mixedPort
           : 7890;
+      // Ports come from the user's config, never invented: both
+      // missing/0 or conflicting ports stop here with a dialog, before
+      // any daemon or iptables rule exists.
+      final ports = await detectRootProxyPorts();
+      final zhPorts = _isZhLocale;
+      if (ports.redir <= 0 && ports.tproxy <= 0) {
+        final message = zhPorts
+            ? '当前配置没有写 redir-port / tproxy-port（或都为 0），透明代理未启动，未写任何规则。\n\n'
+                  '请在配置顶层添加（示例，端口可自选未被占用的）：\n\n'
+                  'redir-port: 12345\n'
+                  'tproxy-port: 12346\n\n'
+                  '只写 redir-port 则只接管 TCP+DNS（UDP 直连）；只写 tproxy-port 则 TCP+UDP 都走 TPROXY。'
+            : 'The current config has no redir-port / tproxy-port (or both are 0), '
+                  'so the transparent proxy was not started and no rules were written.\n\n'
+                  'Add them at the top level of the config (example, pick any free ports):\n\n'
+                  'redir-port: 12345\n'
+                  'tproxy-port: 12346\n\n'
+                  'redir-port alone proxies TCP+DNS (UDP direct); tproxy-port alone '
+                  'sends both TCP and UDP via TPROXY.';
+        await showMessage(
+          title: zhPorts ? '配置缺少透明代理端口' : 'Transparent proxy ports missing',
+          message: TextSpan(text: message),
+        );
+        throw Exception(message);
+      }
+      final conflict = rootProxyPortConflict(ports, mixedPort, zhPorts);
+      if (conflict != null) {
+        await showMessage(
+          title: zhPorts ? '透明代理端口冲突' : 'Transparent proxy port conflict',
+          message: TextSpan(text: conflict),
+        );
+        throw Exception(conflict);
+      }
       if (!await ensureRootProxyCore(mixedPort: mixedPort)) {
         final zh = _isZhLocale;
         final message = zh
@@ -888,8 +1005,8 @@ class GlobalState {
           final zh = _isZhLocale;
           showNotifier(
             zh
-                ? '透明代理已启动（TCP→9797，UDP→9898）'
-                : 'Transparent proxy started (TCP→9797, UDP→9898)',
+                ? '透明代理已启动（${RootProxy.portsLabel(true)}）'
+                : 'Transparent proxy started (${RootProxy.portsLabel(false)})',
           );
           Future.delayed(const Duration(seconds: 2), RootProxy.clearProgress);
           break;
@@ -1021,8 +1138,8 @@ class GlobalState {
       'portInUse' => (
         t('端口被占用', 'Port already in use'),
         t(
-          '9797 / 9898 / 1053 之一已被其他进程占用（可能另一个代理正在运行）。请停止占用进程后重试。',
-          'One of 9797 / 9898 / 1053 is already used by another process (another proxy may be running). Stop it and retry.',
+          '识别到的端口（${RootProxy.portsLabel(true)}）之一已被其他进程占用（可能另一个代理正在运行）。请停止占用进程后重试。',
+          'One of the recognized ports (${RootProxy.portsLabel(false)}) is already used by another process (another proxy may be running). Stop it and retry.',
         ),
       ),
       'configError' => (
@@ -1042,8 +1159,15 @@ class GlobalState {
       'daemonExited' => (
         t('守护进程启动后退出', 'Daemon exited after start'),
         t(
-          'Mihomo 守护进程启动后立即退出或未监听 9797。请查看透明代理日志定位原因。',
-          'The Mihomo daemon exited right after start or never listened on 9797. See the transparent proxy logs.',
+          'Mihomo 守护进程启动后立即退出或未监听识别到的端口（${RootProxy.portsLabel(true)}）。请查看透明代理日志定位原因。',
+          'The Mihomo daemon exited right after start or never listened on the recognized ports (${RootProxy.portsLabel(false)}). See the transparent proxy logs.',
+        ),
+      ),
+      'portsMissing' => (
+        t('配置缺少透明代理端口', 'Transparent proxy ports missing'),
+        t(
+          '守护配置里没有 redir-port / tproxy-port（或都为 0），未写任何规则。请在配置顶层添加（示例）：\n\nredir-port: 12345\ntproxy-port: 12346',
+          'The daemon config has no redir-port / tproxy-port (or both are 0); no rules were written. Add them at the top level (example):\n\nredir-port: 12345\ntproxy-port: 12346',
         ),
       ),
       'kernelMissing' => (

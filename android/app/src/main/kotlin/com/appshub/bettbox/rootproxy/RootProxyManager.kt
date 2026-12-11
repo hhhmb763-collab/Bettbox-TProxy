@@ -33,8 +33,9 @@ object RootProxyManager {
     private const val TAG = "RootProxy"
     const val BASE = "/data/adb/bettbox"
     const val SERVICE_D_SCRIPT = "/data/adb/service.d/bettbox.sh"
-    const val REDIR_PORT = 9797
-    const val TPROXY_PORT = 9898
+    // REDIR/TPROXY ports are recognized from the user's config
+    // (redir-port/tproxy-port) and passed in via proxy.conf; never
+    // hardcoded here. 0 means that takeover mode is not configured.
     const val DNS_PORT = 1053
 
     /**
@@ -238,6 +239,7 @@ object RootProxyManager {
     // --------------------------------------------------------- control ----
     /** Classify a daemon-script failure for the alert dialog. */
     fun classifyStartFailure(out: String): String = when {
+        out.contains("no redir-port/tproxy-port") -> "portsMissing"
         out.contains("already in use by another process") -> "portInUse"
         out.contains("config test failed") -> "configError"
         out.contains("missing or not executable") -> "kernelMissing"
@@ -303,7 +305,7 @@ object RootProxyManager {
         var conf = proxyConf
         if (!probe.contains("tproxy=ok")) {
             conf += "\nENABLE_UDP_TPROXY=0\n"
-            warnings += "kernel TPROXY target unavailable: UDP (except DNS) will go direct, TCP still proxied"
+            warnings += "kernel TPROXY target unavailable: UDP (except DNS) will go direct; in tproxy-only mode (no redir-port) start will fail instead of writing partial rules"
         }
         if (!probe.contains("xt_owner=ok")) {
             conf += "\nHAS_OWNER=0\n"
@@ -434,6 +436,9 @@ object RootProxyManager {
                 "kernelMissing" ->
                     if (zh) "透明代理未启动：未安装 Mihomo 核心"
                     else "Transparent proxy not started: Mihomo core not installed"
+                "portsMissing" ->
+                    if (zh) "透明代理未启动：配置缺少 redir-port/tproxy-port"
+                    else "Transparent proxy not started: config has no redir-port/tproxy-port"
                 else ->
                     if (zh) "透明代理启动失败" else "Transparent proxy failed to start"
             }
@@ -450,6 +455,9 @@ object RootProxyManager {
                 "kernelMissing" ->
                     if (zh) "APK 不含核心，请打开 App 在设置里下载核心或导入本地 arm64 二进制。"
                     else "The APK does not bundle a core; open the app to download it or import a local arm64 binary."
+                "portsMissing" ->
+                    if (zh) "请在配置顶层添加 redir-port / tproxy-port 后重试，未写任何规则。"
+                    else "Add redir-port / tproxy-port to the config and retry; no rules were written."
                 else -> message.lineSequence()
                     .lastOrNull { it.contains("ERROR") } ?: message.take(160)
             }
@@ -514,6 +522,7 @@ object RootProxyManager {
                 """
                 set -e
                 if [ ! -x $BASE/mihomo ]; then echo NO_KERNEL; exit 4; fi
+                if ! grep -Eq '^(redir-port|tproxy-port):[[:space:]]*[1-9][0-9]*' $BASE/config.yaml 2>/dev/null; then echo NO_PORTS; exit 5; fi
                 if [ ! -f $BASE/config.yaml ]; then echo NO_CONFIG; exit 3; fi
                 mkdir -p /data/adb/service.d
                 cp $BASE/bettbox-service.sh $SERVICE_D_SCRIPT
@@ -525,6 +534,7 @@ object RootProxyManager {
             )
             return when {
                 code == 0 && out.contains("AUTOSTART_ON") -> Result(true, out)
+                out.contains("NO_PORTS") -> Result(false, "Config has no redir-port/tproxy-port (or both are 0): add them to the config before enabling autostart. No rules were written.", "portsMissing")
                 out.contains("NO_KERNEL") -> Result(false, "Mihomo core is not installed yet: download it in the app or import a local binary before enabling autostart.", "kernelMissing")
                 out.contains("NO_CONFIG") -> Result(false, "No daemon config yet: start the transparent proxy once first, then enable autostart.")
                 else -> Result(false, "enable autostart failed (code=$code): $out")

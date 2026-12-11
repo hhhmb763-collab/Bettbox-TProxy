@@ -731,6 +731,8 @@ class _RootProxySectionState extends State<RootProxySection> {
   String _kernelSource = '';
   String _latestVersion = '';
   String _daemonStatus = '';
+  int _redirPort = 0;
+  int _tproxyPort = 0;
 
   int get _mixedPort {
     final port = globalState.config.patchClashConfig.mixedPort;
@@ -758,6 +760,7 @@ class _RootProxySectionState extends State<RootProxySection> {
     final autoUpdate = await RootProxy.kernelAutoUpdate;
     final kernel = await RootProxy.kernelStatus();
     final status = await RootProxy.status();
+    final ports = await globalState.detectRootProxyPorts();
     if (!mounted) return;
     setState(() {
       _enabled = enabled;
@@ -767,6 +770,8 @@ class _RootProxySectionState extends State<RootProxySection> {
       _kernelVersion = kernel.version;
       _kernelSource = kernel.source;
       _daemonStatus = status;
+      _redirPort = ports.redir;
+      _tproxyPort = ports.tproxy;
     });
   }
 
@@ -792,10 +797,33 @@ class _RootProxySectionState extends State<RootProxySection> {
       _run(() => _setAutostartInner(value));
 
   Future<void> _setAutostartInner(bool value) async {
+    final zh = Localizations.localeOf(context).languageCode == 'zh';
     // Autostart without transparent mode would boot the daemon while the
     // UI thinks VPN mode is active; enabling one enables the other.
     if (value && !_enabled) {
       await _setEnabled(true);
+    }
+    if (value) {
+      final ports = await globalState.detectRootProxyPorts();
+      if (ports.redir <= 0 && ports.tproxy <= 0) {
+        await _show(
+          zh
+              ? '当前配置没有写 redir-port / tproxy-port（或都为 0），无法开启开机自启。请先在配置顶层添加（示例：redir-port: 12345、tproxy-port: 12346）。'
+              : 'The config has no redir-port / tproxy-port (or both are 0); '
+                    'boot autostart cannot be enabled. Add them first (example: '
+                    'redir-port: 12345, tproxy-port: 12346).',
+        );
+        return;
+      }
+      final conflict = globalState.rootProxyPortConflict(
+        ports,
+        _mixedPort,
+        zh,
+      );
+      if (conflict != null) {
+        await _show(conflict);
+        return;
+      }
     }
     final lists = globalState.rootProxyAccessLists();
     String? yaml;
@@ -850,11 +878,13 @@ class _RootProxySectionState extends State<RootProxySection> {
           title: Text(t('Root 透明代理', 'Root transparent proxy')),
           subtitle: Text(
             t(
-              'TCP→9797 REDIRECT，UDP→9898 TPROXY，DNS 劫持到 1053；'
+              '${RootProxy.portsLabel(true, redir: _redirPort, tproxy: _tproxyPort)}；'
+                  '端口从配置 redir-port/tproxy-port 识别，不写死。'
                   '守护进程 root 独立运行，划掉后台不停止。首次启动请在 KernelSU/Magisk 给本 App 授权 root。'
                   '请关闭系统「私人 DNS」，否则域名规则可能失效。状态：$_daemonStatus',
-              'TCP→9797 REDIRECT, UDP→9898 TPROXY, DNS hijack to 1053; '
-                  'root daemon survives recents-swipe. Grant root to this app in KernelSU/Magisk on first start. '
+              '${RootProxy.portsLabel(false, redir: _redirPort, tproxy: _tproxyPort)}; '
+                  'ports are recognized from the config redir-port/tproxy-port, never hardcoded. '
+                  'Root daemon survives recents-swipe. Grant root to this app in KernelSU/Magisk on first start. '
                   'Turn off system Private DNS. Status: $_daemonStatus',
             ),
           ),

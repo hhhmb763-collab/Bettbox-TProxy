@@ -11,8 +11,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 ///
 /// When enabled, starting the proxy launches a root mihomo daemon from
 /// /data/adb/bettbox instead of the VpnService TUN, so it keeps running
-/// after the app is swiped away from recents. Ports are the user's:
-/// redir-port 9797 (TCP), tproxy-port 9898 (UDP), DNS hijack to 1053.
+/// after the app is swiped away from recents. The redir/tproxy ports
+/// are read from the user's own config (redir-port / tproxy-port),
+/// never hardcoded; DNS hijack goes to 1053.
 /// One start/download stage event from the native side.
 class RootProxyProgress {
   final String stage;
@@ -80,8 +81,58 @@ class RootProxy {
 
   static void clearProgress() => progress.value = null;
 
-  static const redirPort = 9797;
-  static const tproxyPort = 9898;
+  /// Last recognized config ports (0 = not set in config), refreshed
+  /// whenever the daemon config is built or ports are detected. Used
+  /// for synchronous UI display (settings subtitle, port dialog).
+  static int detectedRedirPort = 0;
+  static int detectedTproxyPort = 0;
+
+  /// Parse top-level redir-port / tproxy-port from a config YAML.
+  /// Missing or 0 means that takeover mode is not configured.
+  static ({int redir, int tproxy}) parsePorts(String yaml) {
+    int top(String key) {
+      final match = RegExp(
+        '^${RegExp.escape(key)}:\\s*(\\d+)',
+        multiLine: true,
+      ).firstMatch(yaml);
+      return int.tryParse(match?.group(1) ?? '') ?? 0;
+    }
+
+    final ports = (redir: top('redir-port'), tproxy: top('tproxy-port'));
+    detectedRedirPort = ports.redir;
+    detectedTproxyPort = ports.tproxy;
+    return ports;
+  }
+
+  /// Human description of the takeover mode for the recognized ports.
+  static String portsLabel(bool zh, {int? redir, int? tproxy}) {
+    final r = redir ?? detectedRedirPort;
+    final t = tproxy ?? detectedTproxyPort;
+    String tr(String zhText, String enText) => zh ? zhText : enText;
+    if (r > 0 && t > 0) {
+      return tr(
+        'TCP→$r REDIRECT，UDP→$t TPROXY，DNS 劫持到 $dnsPort',
+        'TCP→$r REDIRECT, UDP→$t TPROXY, DNS hijack to $dnsPort',
+      );
+    }
+    if (r > 0) {
+      return tr(
+        '仅 redir-port $r：TCP+DNS 接管，UDP 直连（配置未写 tproxy-port）',
+        'redir-port $r only: TCP+DNS proxied, UDP direct (no tproxy-port in config)',
+      );
+    }
+    if (t > 0) {
+      return tr(
+        '仅 tproxy-port $t：TCP+UDP 都走 TPROXY，DNS 劫持到 $dnsPort',
+        'tproxy-port $t only: TCP+UDP via TPROXY, DNS hijack to $dnsPort',
+      );
+    }
+    return tr(
+      '配置未写 redir-port/tproxy-port，透明代理无法启动',
+      'No redir-port/tproxy-port in config; transparent proxy cannot start',
+    );
+  }
+
   static const dnsPort = 1053;
   static const controllerPort = 9090;
   static const routingMark = 666;
@@ -162,9 +213,12 @@ class RootProxy {
     required String homeDir,
   }) async {
     progress.value = const RootProxyProgress(stage: 'requestingRoot');
+    final ports = parsePorts(configYaml);
     final res = await _invoke('rootProxyStart', {
       'config': configYaml,
       'mixedPort': mixedPort,
+      'redirPort': ports.redir,
+      'tproxyPort': ports.tproxy,
       'bypassPackages': bypassPackages,
       'onlyPackages': onlyPackages,
       'onlyMode': onlyMode,
@@ -187,9 +241,12 @@ class RootProxy {
     required bool enableIpv6,
     required String homeDir,
   }) async {
+    final ports = parsePorts(configYaml);
     final res = await _invoke('rootProxyReload', {
       'config': configYaml,
       'mixedPort': mixedPort,
+      'redirPort': ports.redir,
+      'tproxyPort': ports.tproxy,
       'bypassPackages': bypassPackages,
       'onlyPackages': onlyPackages,
       'onlyMode': onlyMode,
@@ -234,10 +291,15 @@ class RootProxy {
     required bool enableIpv6,
     required String homeDir,
   }) async {
+    final ports = configYaml == null
+        ? (redir: detectedRedirPort, tproxy: detectedTproxyPort)
+        : parsePorts(configYaml);
     final res = await _invoke('rootProxySetAutostart', {
       'enabled': enabled,
       'config': configYaml,
       'mixedPort': mixedPort,
+      'redirPort': ports.redir,
+      'tproxyPort': ports.tproxy,
       'bypassPackages': bypassPackages,
       'onlyPackages': onlyPackages,
       'onlyMode': onlyMode,

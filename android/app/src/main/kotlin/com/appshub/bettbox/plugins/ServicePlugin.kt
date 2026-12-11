@@ -147,6 +147,8 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     call.argument<List<String>>("onlyPackages") ?: emptyList(),
                 )
                 val conf = buildProxyConf(
+                    redirPort = call.argument<Int>("redirPort") ?: 0,
+                    tproxyPort = call.argument<Int>("tproxyPort") ?: 0,
                     mixedPort = call.argument<Int>("mixedPort") ?: 7890,
                     bypassUids = bypass,
                     onlyUids = only,
@@ -180,6 +182,8 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     call.argument<List<String>>("onlyPackages") ?: emptyList(),
                 )
                 val conf = buildProxyConf(
+                    redirPort = call.argument<Int>("redirPort") ?: 0,
+                    tproxyPort = call.argument<Int>("tproxyPort") ?: 0,
                     mixedPort = call.argument<Int>("mixedPort") ?: 7890,
                     bypassUids = bypass,
                     onlyUids = only,
@@ -202,6 +206,8 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     call.argument<List<String>>("onlyPackages") ?: emptyList(),
                 )
                 val conf = buildProxyConf(
+                    redirPort = call.argument<Int>("redirPort") ?: 0,
+                    tproxyPort = call.argument<Int>("tproxyPort") ?: 0,
                     mixedPort = call.argument<Int>("mixedPort") ?: 7890,
                     bypassUids = bypass,
                     onlyUids = only,
@@ -290,14 +296,16 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
     }
 
     private fun buildProxyConf(
+        redirPort: Int,
+        tproxyPort: Int,
         mixedPort: Int,
         bypassUids: List<Int>,
         onlyUids: List<Int>,
         onlyMode: Boolean = false,
         enableIpv6: Boolean,
     ): String = buildString {
-        appendLine("REDIR_PORT=${RootProxyManager.REDIR_PORT}")
-        appendLine("TPROXY_PORT=${RootProxyManager.TPROXY_PORT}")
+        appendLine("REDIR_PORT=$redirPort")
+        appendLine("TPROXY_PORT=$tproxyPort")
         appendLine("DNS_PORT=${RootProxyManager.DNS_PORT}")
         appendLine("MIXED_PORT=$mixedPort")
         appendLine("APP_UID=${RootProxyManager.appUid()}")
