@@ -32,6 +32,7 @@ BYPASS_UIDS=""
 ONLY_UIDS=""
 ONLY_MODE=0
 MIXED_PORT=7890
+CONTROLLER_PORT=9090
 ENABLE_IPV6=1
 ENABLE_UDP_TPROXY=1
 HAS_OWNER=1
@@ -326,6 +327,98 @@ rules_present() {
 }
 
 # -------------------------------------------------------------- daemon ---
+
+# ------------------------------------------------------- listen ports --
+# Internal listener ports (external-controller / mixed / DNS) must never
+# kill the start just because another app (e.g. official Bettbox's
+# embedded core on 9090) holds them. The preferred controller port is
+# the one in the user's config (external-controller: ...:9091); when a
+# preferred port is occupied by another process we pick the next free
+# port upward, rewrite the daemon config, record the actual ports in
+# run/*.port for the app, and say so in the startup log / start output.
+# User-specified redir/tproxy ports are NOT moved: rules and the config
+# must agree, so an occupied redir/tproxy port stays a clear error.
+port_in_use() {
+    hex=$(printf '%04X' "$1" 2>/dev/null) || return 1
+    grep -qiE ":$hex [0-9A-F]+:[0-9A-F]+ 0A" /proc/net/tcp /proc/net/tcp6 2>/dev/null && return 0
+    grep -qi ":$hex " /proc/net/udp /proc/net/udp6 2>/dev/null && return 0
+    return 1
+}
+
+# pick_free_port <preferred> <reserved-space-list>; echoes chosen port.
+pick_free_port() {
+    cand=$1; reserved=" $2 "; tries=0
+    [ "$cand" -gt 0 ] 2>/dev/null || cand=9090
+    while [ $tries -lt 2000 ]; do
+        case "$reserved" in *" $cand "*) ;; *)
+            port_in_use "$cand" || { echo "$cand"; return 0; } ;;
+        esac
+        cand=$((cand + 1)); [ "$cand" -gt 65535 ] && cand=20000
+        tries=$((tries + 1))
+    done
+    echo "$1"
+}
+
+conf_controller_port() {
+    sed -n "s/^external-controller:[[:space:]]*['\"]*[^:'\" ]*:\([0-9][0-9]*\).*/\1/p" "$CONF" 2>/dev/null | head -n 1
+}
+
+conf_top_port() {
+    sed -n "s/^$1:[[:space:]]*\([0-9][0-9]*\).*/\1/p" "$CONF" 2>/dev/null | head -n 1
+}
+
+# Rewrite a top-level "key: value" line in the daemon config.
+conf_set_top() {
+    if grep -q "^$1:" "$CONF" 2>/dev/null; then
+        sed "s|^$1:.*|$1: $2|" "$CONF" > "$CONF.tmp" && cat "$CONF.tmp" > "$CONF" && rm -f "$CONF.tmp"
+    else
+        printf '%s: %s\n' "$1" "$2" >> "$CONF"
+    fi
+}
+
+resolve_listen_ports() {
+    mkdir -p "$BASE/run"
+    pref_controller=$(conf_controller_port)
+    [ -n "$pref_controller" ] || pref_controller=$CONTROLLER_PORT
+    [ "$pref_controller" -gt 0 ] 2>/dev/null || pref_controller=9090
+    pref_mixed=$(conf_top_port mixed-port)
+    [ -n "$pref_mixed" ] || pref_mixed=$MIXED_PORT
+    [ "$pref_mixed" -gt 0 ] 2>/dev/null || pref_mixed=7890
+    reserved="$REDIR_PORT $TPROXY_PORT"
+    ACTUAL_CONTROLLER_PORT=$(pick_free_port "$pref_controller" "$reserved $pref_mixed $DNS_PORT")
+    ACTUAL_MIXED_PORT=$(pick_free_port "$pref_mixed" "$reserved $ACTUAL_CONTROLLER_PORT $DNS_PORT")
+    actual_dns=$(pick_free_port "$DNS_PORT" "$reserved $ACTUAL_CONTROLLER_PORT $ACTUAL_MIXED_PORT")
+    if [ "$ACTUAL_CONTROLLER_PORT" != "$pref_controller" ]; then
+        event "WARN: external-controller port $pref_controller already in use by another process; daemon controller moved to 127.0.0.1:$ACTUAL_CONTROLLER_PORT"
+        log "WARN: port $pref_controller (external-controller) already in use; using $ACTUAL_CONTROLLER_PORT instead"
+    fi
+    if [ "$ACTUAL_MIXED_PORT" != "$pref_mixed" ]; then
+        event "WARN: mixed-port $pref_mixed already in use by another process; daemon mixed-port moved to $ACTUAL_MIXED_PORT"
+        log "WARN: port $pref_mixed (mixed-port) already in use; using $ACTUAL_MIXED_PORT instead"
+    fi
+    if [ "$actual_dns" != "$DNS_PORT" ]; then
+        event "WARN: DNS port $DNS_PORT already in use by another process; daemon DNS moved to $actual_dns"
+        log "WARN: port $DNS_PORT (DNS) already in use; using $actual_dns instead"
+        DNS_PORT=$actual_dns
+        sed "s|^\([[:space:]]*listen:\).*|\1 0.0.0.0:$DNS_PORT|" "$CONF" > "$CONF.tmp" && cat "$CONF.tmp" > "$CONF" && rm -f "$CONF.tmp"
+    fi
+    conf_set_top external-controller "127.0.0.1:$ACTUAL_CONTROLLER_PORT"
+    conf_set_top mixed-port "$ACTUAL_MIXED_PORT"
+    CONTROLLER_PORT=$ACTUAL_CONTROLLER_PORT
+    MIXED_PORT=$ACTUAL_MIXED_PORT
+    echo "$ACTUAL_CONTROLLER_PORT" > "$BASE/run/controller.port"
+    echo "$ACTUAL_MIXED_PORT" > "$BASE/run/mixed.port"
+    echo "$DNS_PORT" > "$BASE/run/dns.port"
+    log "controller 127.0.0.1:$ACTUAL_CONTROLLER_PORT mixed-port $ACTUAL_MIXED_PORT dns $DNS_PORT"
+}
+
+actual_ports_line() {
+    c=$(cat "$BASE/run/controller.port" 2>/dev/null)
+    m=$(cat "$BASE/run/mixed.port" 2>/dev/null)
+    [ -n "$c" ] && echo "CONTROLLER_PORT=$c"
+    [ -n "$m" ] && echo "ACTUAL_MIXED_PORT=$m"
+}
+
 start_daemon() {
     mkdir -p "$BASE/run" "$BASE/logs"
     if daemon_alive; then
@@ -334,6 +427,7 @@ start_daemon() {
     fi
     [ -x "$BIN" ] || { log "ERROR: $BIN missing or not executable"; return 1; }
     [ -f "$CONF" ] || { log "ERROR: $CONF missing"; return 1; }
+    resolve_listen_ports
     if ! "$BIN" -t -d "$BASE" -f "$CONF" > "$BASE/run/config-test.log" 2>&1; then
         # Surface the concrete yaml error in the start alert/startup
         # log so users can report it without digging for the file.
@@ -342,9 +436,10 @@ start_daemon() {
         log "ERROR: config test failed: $detail (see $BASE/run/config-test.log)"
         return 1
     fi
-    # Port precheck: refuse to fight another process for our ports.
-    # Only configured ports (>0) plus DNS are checked.
-    check_ports="$DNS_PORT"
+    # Port precheck: user-specified redir/tproxy ports are never moved,
+    # so refuse clearly if another process holds them. Internal ports
+    # (controller/mixed/DNS) were already moved to free ones above.
+    check_ports=""
     [ "$HAS_REDIR" = "1" ] && check_ports="$REDIR_PORT $check_ports"
     [ "$HAS_TPROXY" = "1" ] && check_ports="$TPROXY_PORT $check_ports"
     for port in $check_ports; do
@@ -371,13 +466,15 @@ start_daemon() {
         # Redir listens on TCP; tproxy-only mode listens on tproxy-port.
         listen_port=$REDIR_PORT
         [ "$HAS_REDIR" = "1" ] || listen_port=$TPROXY_PORT
-        if grep -qi ":$(printf '%04X' $listen_port) " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
-            log "daemon started pid=$(daemon_pid)"
+        if grep -qi ":$(printf '%04X' $listen_port) " /proc/net/tcp /proc/net/tcp6 2>/dev/null \
+            && grep -qi ":$(printf '%04X' $ACTUAL_CONTROLLER_PORT) " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+            log "daemon started pid=$(daemon_pid) controller=127.0.0.1:$ACTUAL_CONTROLLER_PORT"
             return 0
         fi
         i=$((i + 1)); sleep 0.2 2>/dev/null || sleep 1
     done
-    log "ERROR: daemon did not open configured port $listen_port in time"
+    log "ERROR: daemon did not open configured port $listen_port / controller $ACTUAL_CONTROLLER_PORT in time; see $LOG_FILE"
+    stop_daemon
     return 1
 }
 
@@ -494,6 +591,7 @@ cmd_start() {
         event "already running pid=$(daemon_pid)"
         start_watchdog
         log "already running pid=$(daemon_pid)"
+        actual_ports_line
         echo "RUNNING $(daemon_pid)"
         return 0
     fi
@@ -561,8 +659,9 @@ cmd_start() {
     else
         mode_desc="TCP+UDP->$TPROXY_PORT TPROXY"
     fi
-    event "rules applied: $mode_desc DNS->$DNS_PORT pid=$(daemon_pid)"
-    log "transparent proxy up: $mode_desc dns->$DNS_PORT"
+    event "rules applied: $mode_desc DNS->$DNS_PORT controller->127.0.0.1:$CONTROLLER_PORT pid=$(daemon_pid)"
+    log "transparent proxy up: $mode_desc dns->$DNS_PORT controller->127.0.0.1:$CONTROLLER_PORT"
+    actual_ports_line
     echo "RUNNING $(daemon_pid)"
     return 0
 }
@@ -582,6 +681,7 @@ cmd_stop() {
 }
 
 cmd_status() {
+    actual_ports_line
     if daemon_alive && rules_present; then
         echo "RUNNING $(daemon_pid)"
     elif daemon_alive; then

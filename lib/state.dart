@@ -505,26 +505,39 @@ class GlobalState {
     final patch = config.patchClashConfig;
     var redir = patch.redirPort;
     var tproxy = patch.tproxyPort;
-    if (redir <= 0 || tproxy <= 0) {
-      final profile = config.currentProfile;
-      if (profile != null) {
-        try {
-          final path = await appPath.getProfilePath(profile.id);
-          final yaml = await File(path).readAsString();
-          final fromProfile = RootProxy.parsePorts(yaml);
-          if (redir <= 0) redir = fromProfile.redir;
-          if (tproxy <= 0) tproxy = fromProfile.tproxy;
-        } catch (e) {
-          commonPrint.warn(
-            'Read profile ports failed: $e',
-            module: 'RootProxy',
-          );
-        }
+    // Always read the profile: the external-controller port is also
+    // recognized from the user's config (e.g. 127.0.0.1:9091) instead
+    // of being forced to 9090, which may already be held by another
+    // app's core. Occupancy fallback happens in the daemon script.
+    final profile = config.currentProfile;
+    if (profile != null) {
+      try {
+        final path = await appPath.getProfilePath(profile.id);
+        final yaml = await File(path).readAsString();
+        final fromProfile = RootProxy.parsePorts(yaml);
+        if (redir <= 0) redir = fromProfile.redir;
+        if (tproxy <= 0) tproxy = fromProfile.tproxy;
+        RootProxy.parseControllerPort(yaml);
+      } catch (e) {
+        commonPrint.warn(
+          'Read profile ports failed: $e',
+          module: 'RootProxy',
+        );
       }
     }
     RootProxy.detectedRedirPort = redir;
     RootProxy.detectedTproxyPort = tproxy;
     return (redir: redir, tproxy: tproxy);
+  }
+
+  /// Preferred daemon controller port: user's config port when
+  /// written, else the App external-controller setting, else 9090.
+  int get rootProxyPreferredControllerPort {
+    if (RootProxy.detectedControllerPort > 0) {
+      return RootProxy.detectedControllerPort;
+    }
+    final patchPort = config.patchClashConfig.externalControllerPort;
+    return patchPort > 0 ? patchPort : RootProxy.defaultControllerPort;
   }
 
   /// Validate recognized ports against each other and the fixed
@@ -555,7 +568,7 @@ class GlobalState {
     final fixed = <String, int>{
       'mixed-port': mixedPort,
       'DNS': RootProxy.dnsPort,
-      'external-controller': RootProxy.controllerPort,
+      'external-controller': rootProxyPreferredControllerPort,
     };
     for (final (name, port) in [
       ('redir-port', ports.redir),
@@ -604,7 +617,7 @@ class GlobalState {
           }.toList(),
           allowLan: true,
           externalController: ExternalControllerStatus.open,
-          externalControllerPort: RootProxy.controllerPort,
+          externalControllerPort: rootProxyPreferredControllerPort,
           secret: await RootProxy.secret,
         )
         .copyWith
@@ -639,9 +652,12 @@ class GlobalState {
     out = setTop('tproxy-port', '${ports.tproxy}');
     out = setTop('allow-lan', 'true');
     out = setTop('bind-address', "'*'");
+    // Respect the user's external-controller port (loopback forced);
+    // the daemon script moves it to a free port at start if occupied
+    // and reports the actual port back to the App.
     out = setTop(
       'external-controller',
-      '127.0.0.1:${RootProxy.controllerPort}',
+      '127.0.0.1:$rootProxyPreferredControllerPort',
     );
     out = setTop('secret', "'$secret'");
     out = setTop('external-ui', "''");
@@ -1006,10 +1022,16 @@ class GlobalState {
             commonPrint.warn(res.message, module: 'RootProxy');
           }
           final zh = _isZhLocale;
+          final portWarns = res.message
+              .split('\n')
+              .where((l) => l.contains('WARN: port'))
+              .map((l) => l.replaceFirst(RegExp(r'^.*WARN: '), ''))
+              .join('; ');
           showNotifier(
-            zh
-                ? '透明代理已启动（${RootProxy.portsLabel(true)}）'
-                : 'Transparent proxy started (${RootProxy.portsLabel(false)})',
+            (zh
+                    ? '透明代理已启动（${RootProxy.portsLabel(true)}，controller 127.0.0.1:${RootProxy.controllerPort}）'
+                    : 'Transparent proxy started (${RootProxy.portsLabel(false)}, controller 127.0.0.1:${RootProxy.controllerPort})') +
+                (portWarns.isEmpty ? '' : '\n$portWarns'),
           );
           Future.delayed(const Duration(seconds: 2), RootProxy.clearProgress);
           break;

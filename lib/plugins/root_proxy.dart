@@ -104,6 +104,55 @@ class RootProxy {
     return ports;
   }
 
+  /// Parse the external-controller port from a config YAML
+  /// (`external-controller: '127.0.0.1:9091'`). 0 when absent/invalid;
+  /// the host part is ignored, the daemon always binds loopback.
+  static int parseControllerPort(String yaml) {
+    final match = RegExp(
+      r"""^external-controller:\s*['"]?[^:'"\s]*:(\d+)""",
+      multiLine: true,
+    ).firstMatch(yaml);
+    final port = int.tryParse(match?.group(1) ?? '') ?? 0;
+    detectedControllerPort =
+        (port > 0 && port <= 65535) ? port : 0;
+    return detectedControllerPort;
+  }
+
+  /// Preferred controller port for a config: the user's own
+  /// external-controller port when written, else 9090. Occupancy
+  /// fallback to a free port happens in the daemon script at start.
+  static int preferredControllerPort(String yaml) {
+    final fromConfig = parseControllerPort(yaml);
+    return fromConfig > 0 ? fromConfig : defaultControllerPort;
+  }
+
+  /// Record actual daemon ports reported by the native side.
+  static Future<void> _recordActualPorts(Map<String, dynamic> res) async {
+    final prefs = await _prefs;
+    final controller = (res['controllerPort'] as num?)?.toInt() ?? 0;
+    if (controller > 0 && controller <= 65535) {
+      controllerPort = controller;
+      await prefs.setInt(_controllerPortKey, controller);
+    }
+    final mixed = (res['mixedPort'] as num?)?.toInt() ?? 0;
+    if (mixed > 0 && mixed <= 65535) {
+      actualMixedPort = mixed;
+      await prefs.setInt(_mixedPortKey, mixed);
+    }
+  }
+
+  /// Load persisted actual ports (call during app init / before the
+  /// first controller request after a restart or boot autostart).
+  static Future<void> loadActualPorts() async {
+    final prefs = await _prefs;
+    final controller = prefs.getInt(_controllerPortKey) ?? 0;
+    if (controller > 0 && controller <= 65535) {
+      controllerPort = controller;
+    }
+    final mixed = prefs.getInt(_mixedPortKey) ?? 0;
+    if (mixed > 0 && mixed <= 65535) actualMixedPort = mixed;
+  }
+
   /// Human description of the takeover mode for the recognized ports.
   static String portsLabel(bool zh, {int? redir, int? tproxy}) {
     final r = redir ?? detectedRedirPort;
@@ -134,7 +183,22 @@ class RootProxy {
   }
 
   static const dnsPort = 1053;
-  static const controllerPort = 9090;
+  static const defaultControllerPort = 9090;
+
+  /// Actual daemon external-controller port. Starts as the port from
+  /// the user's config (external-controller: ...:9091) or 9090; the
+  /// daemon script moves it to a free port when occupied and reports
+  /// the actual value back, which is persisted here so every App-side
+  /// controller call targets the port the daemon really listens on.
+  static int controllerPort = defaultControllerPort;
+
+  /// Controller port recognized in the current profile config
+  /// (0 = not written there).
+  static int detectedControllerPort = 0;
+
+  /// Actual daemon mixed-port after occupancy fallback (0 = unknown,
+  /// callers fall back to the configured mixed-port).
+  static int actualMixedPort = 0;
   static const routingMark = 666;
 
   static const _enabledKey = 'root_proxy_enabled';
@@ -142,6 +206,8 @@ class RootProxy {
   static const _kernelAutoUpdateKey = 'kernel_auto_update';
   static const _kernelLastCheckKey = 'kernel_last_auto_check';
   static const _secretKey = 'root_proxy_secret';
+  static const _controllerPortKey = 'root_proxy_controller_port';
+  static const _mixedPortKey = 'root_proxy_mixed_port';
 
   static const _channel = MethodChannel('service');
 
@@ -217,6 +283,7 @@ class RootProxy {
     final res = await _invoke('rootProxyStart', {
       'config': configYaml,
       'mixedPort': mixedPort,
+      'controllerPort': preferredControllerPort(configYaml),
       'redirPort': ports.redir,
       'tproxyPort': ports.tproxy,
       'bypassPackages': bypassPackages,
@@ -225,6 +292,7 @@ class RootProxy {
       'enableIpv6': enableIpv6,
       'homeDir': homeDir,
     });
+    await _recordActualPorts(res);
     return (
       ok: res['ok'] == true,
       message: res['message']?.toString() ?? '',
@@ -245,6 +313,7 @@ class RootProxy {
     final res = await _invoke('rootProxyReload', {
       'config': configYaml,
       'mixedPort': mixedPort,
+      'controllerPort': preferredControllerPort(configYaml),
       'redirPort': ports.redir,
       'tproxyPort': ports.tproxy,
       'bypassPackages': bypassPackages,
@@ -254,6 +323,7 @@ class RootProxy {
       'homeDir': homeDir,
       'secret': await secret,
     });
+    await _recordActualPorts(res);
     return (ok: res['ok'] == true, message: res['message']?.toString() ?? '');
   }
 
@@ -267,6 +337,7 @@ class RootProxy {
     if (!supported) return 'STOPPED';
     try {
       final res = await _invoke('rootProxyStatus', {});
+      await _recordActualPorts(res);
       return res['status']?.toString() ?? 'STOPPED';
     } catch (_) {
       return 'STOPPED';
@@ -298,6 +369,9 @@ class RootProxy {
       'enabled': enabled,
       'config': configYaml,
       'mixedPort': mixedPort,
+      'controllerPort': configYaml == null
+          ? controllerPort
+          : preferredControllerPort(configYaml),
       'redirPort': ports.redir,
       'tproxyPort': ports.tproxy,
       'bypassPackages': bypassPackages,
@@ -428,7 +502,10 @@ class RootProxy {
     ({bool ok, String current, String latest, bool hasUpdate, String message})
   >
   kernelCheckUpdate(int mixedPort) async {
-    final res = await _invoke('kernelCheckUpdate', {'mixedPort': mixedPort});
+    await loadActualPorts();
+    final res = await _invoke('kernelCheckUpdate', {
+      'mixedPort': actualMixedPort > 0 ? actualMixedPort : mixedPort,
+    });
     return (
       ok: res['ok'] == true,
       current: res['current']?.toString() ?? '',
@@ -444,7 +521,10 @@ class RootProxy {
   kernelUpdate(int mixedPort) async {
     progress.value = const RootProxyProgress(stage: 'requestingRoot');
     try {
-      final res = await _invoke('kernelUpdate', {'mixedPort': mixedPort});
+      await loadActualPorts();
+      final res = await _invoke('kernelUpdate', {
+        'mixedPort': actualMixedPort > 0 ? actualMixedPort : mixedPort,
+      });
       return (
         ok: res['ok'] == true,
         message: res['message']?.toString() ?? '',
@@ -494,7 +574,9 @@ class RootProxy {
     String method,
     String path, {
     Object? body,
+    bool retried = false,
   }) async {
+    await loadActualPorts();
     try {
       final client = HttpClient()
         ..connectionTimeout = const Duration(seconds: 3)
@@ -515,6 +597,15 @@ class RootProxy {
       client.close();
       return response;
     } catch (_) {
+      // The daemon may have moved ports at boot/tile start while the
+      // persisted port is stale: refresh from the script once, retry.
+      if (!retried) {
+        final before = controllerPort;
+        await status();
+        if (controllerPort != before) {
+          return _controller(method, path, body: body, retried: true);
+        }
+      }
       return null;
     }
   }

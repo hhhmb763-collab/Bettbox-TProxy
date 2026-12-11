@@ -150,6 +150,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     redirPort = call.argument<Int>("redirPort") ?: 0,
                     tproxyPort = call.argument<Int>("tproxyPort") ?: 0,
                     mixedPort = call.argument<Int>("mixedPort") ?: 7890,
+                    controllerPort = call.argument<Int>("controllerPort") ?: 9090,
                     bypassUids = bypass,
                     onlyUids = only,
                     onlyMode = call.argument<Boolean>("onlyMode") ?: false,
@@ -161,14 +162,23 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     call.argument<String>("homeDir"),
                     call.argument<Int>("mixedPort") ?: 7890,
                 )
-                mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
+                mapOf(
+                    "ok" to r.ok, "message" to r.message, "code" to r.code,
+                    "controllerPort" to r.controllerPort, "mixedPort" to r.mixedPort,
+                )
             }
             "rootProxyStop" -> rootProxyAsync(result) {
                 val r = RootProxyManager.stop()
                 mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
             }
             "rootProxyStatus" -> rootProxyAsync(result) {
-                mapOf("status" to RootProxyManager.status())
+                val status = RootProxyManager.status()
+                val (controller, mixed) = RootProxyManager.actualPorts()
+                mapOf(
+                    "status" to status,
+                    "controllerPort" to controller,
+                    "mixedPort" to mixed,
+                )
             }
             "rootProxyCheck" -> rootProxyAsync(result) {
                 mapOf("report" to RootProxyManager.checkKernelSupport())
@@ -185,6 +195,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     redirPort = call.argument<Int>("redirPort") ?: 0,
                     tproxyPort = call.argument<Int>("tproxyPort") ?: 0,
                     mixedPort = call.argument<Int>("mixedPort") ?: 7890,
+                    controllerPort = call.argument<Int>("controllerPort") ?: 9090,
                     bypassUids = bypass,
                     onlyUids = only,
                     onlyMode = call.argument<Boolean>("onlyMode") ?: false,
@@ -209,6 +220,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     redirPort = call.argument<Int>("redirPort") ?: 0,
                     tproxyPort = call.argument<Int>("tproxyPort") ?: 0,
                     mixedPort = call.argument<Int>("mixedPort") ?: 7890,
+                    controllerPort = call.argument<Int>("controllerPort") ?: 9090,
                     bypassUids = bypass,
                     onlyUids = only,
                     onlyMode = call.argument<Boolean>("onlyMode") ?: false,
@@ -220,7 +232,10 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     call.argument<String>("homeDir"),
                     call.argument<String>("secret") ?: "",
                 )
-                mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
+                mapOf(
+                    "ok" to r.ok, "message" to r.message, "code" to r.code,
+                    "controllerPort" to r.controllerPort, "mixedPort" to r.mixedPort,
+                )
             }
             "rootProxyStartupLog" -> rootProxyAsync(result) {
                 mapOf("log" to RootProxyManager.readStartupLog(call.argument<Int>("lines") ?: 200))
@@ -299,6 +314,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         redirPort: Int,
         tproxyPort: Int,
         mixedPort: Int,
+        controllerPort: Int = 9090,
         bypassUids: List<Int>,
         onlyUids: List<Int>,
         onlyMode: Boolean = false,
@@ -308,6 +324,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         appendLine("TPROXY_PORT=$tproxyPort")
         appendLine("DNS_PORT=${RootProxyManager.DNS_PORT}")
         appendLine("MIXED_PORT=$mixedPort")
+        appendLine("CONTROLLER_PORT=$controllerPort")
         appendLine("APP_UID=${RootProxyManager.appUid()}")
         appendLine("BYPASS_UIDS=\"${bypassUids.joinToString(" ")}\"")
         appendLine("ONLY_UIDS=\"${onlyUids.joinToString(" ")}\"")

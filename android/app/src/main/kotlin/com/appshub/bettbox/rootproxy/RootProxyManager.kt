@@ -43,7 +43,16 @@ object RootProxyManager {
      * rootDenied | rootTimeout | noSu | downloadFailed | rulesFailed |
      * portInUse | configError | daemonExited | kernelMissing | generic.
      */
-    data class Result(val ok: Boolean, val message: String, val code: String = "")
+    data class Result(
+        val ok: Boolean,
+        val message: String,
+        val code: String = "",
+        // Actual daemon listener ports after occupancy fallback in the
+        // script (0 = unknown); the app persists these so its
+        // controller calls target the port the daemon really uses.
+        val controllerPort: Int = 0,
+        val mixedPort: Int = 0,
+    )
 
     /** Start/update stage event pushed to the UI (never silent waits). */
     data class Progress(
@@ -249,6 +258,30 @@ object RootProxyManager {
         else -> "generic"
     }
 
+    /** Parse CONTROLLER_PORT=/ACTUAL_MIXED_PORT= lines from script output. */
+    fun parseActualPorts(out: String): Pair<Int, Int> {
+        val controller = Regex("""CONTROLLER_PORT=(\d+)""").find(out)
+            ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        val mixed = Regex("""ACTUAL_MIXED_PORT=(\d+)""").find(out)
+            ?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        return controller to mixed
+    }
+
+    /** Actual ports recorded by the script in $BASE/run/*.port. */
+    fun actualPorts(): Pair<Int, Int> {
+        val (_, out) = suExec(
+            "echo CONTROLLER_PORT=\$(cat $BASE/run/controller.port 2>/dev/null); " +
+                "echo ACTUAL_MIXED_PORT=\$(cat $BASE/run/mixed.port 2>/dev/null)",
+            15,
+        )
+        return parseActualPorts(out)
+    }
+
+    private fun withPorts(result: Result, out: String): Result {
+        val (controller, mixed) = parseActualPorts(out)
+        return result.copy(controllerPort = controller, mixedPort = mixed)
+    }
+
     private fun runStartScript(): SuResult {
         emitProgress("startingDaemon")
         return suExecRaw("$BASE/bettbox-proxy.sh start", 90) { line ->
@@ -282,7 +315,7 @@ object RootProxyManager {
         val warnText = if (warnings.isEmpty()) "" else "\nWARN: " + warnings.joinToString("; ")
         return if (r.code == 0 && r.output.contains("RUNNING")) {
             emitProgress("done", percent = 100)
-            Result(true, r.output + warnText)
+            withPorts(Result(true, r.output + warnText), r.output)
         } else {
             val code = if (r.failure.isNotEmpty()) r.failure
             else classifyStartFailure(r.output)
@@ -323,12 +356,24 @@ object RootProxyManager {
 
     /** Sync a fresh config and hot-reload the daemon (API, else restart). */
     fun reload(configYaml: String, proxyConf: String, homeDir: String?, secret: String): Result {
-        val install = installFiles(configYaml, proxyConf, homeDir)
+        val running = isRunning()
+        val (actualController, actualMixed) = if (running) actualPorts() else (0 to 0)
+        // Pin the synced config to the port the running daemon really
+        // listens on (it may have moved off the preferred port when
+        // that was occupied); a stopped daemon re-resolves at start.
+        val effectiveYaml = if (running && actualController > 0) {
+            configYaml.replace(
+                Regex("""(?m)^external-controller:.*$"""),
+                "external-controller: 127.0.0.1:$actualController",
+            )
+        } else configYaml
+        val install = installFiles(effectiveYaml, proxyConf, homeDir)
         if (!install.ok) return install
         applyProbeDegrade(proxyConf)
-        if (!isRunning()) return Result(true, "config synced (daemon not running)")
+        if (!running) return Result(true, "config synced (daemon not running)")
+        val controllerPort = if (actualController > 0) actualController else 9090
         return try {
-            val conn = URL("http://127.0.0.1:9090/configs?force=true")
+            val conn = URL("http://127.0.0.1:$controllerPort/configs?force=true")
                 .openConnection(Proxy.NO_PROXY) as HttpURLConnection
             conn.requestMethod = "PUT"
             conn.connectTimeout = 5_000
@@ -343,7 +388,10 @@ object RootProxyManager {
                 // port): reapply iptables so rules match the new conf.
                 val (rc, rout) = suExec("$BASE/bettbox-proxy.sh rules", 60)
                 if (rc == 0 && rout.contains("RULES_OK")) {
-                    Result(true, "daemon config hot-reloaded, rules reapplied")
+                    Result(
+                        true, "daemon config hot-reloaded, rules reapplied",
+                        controllerPort = controllerPort, mixedPort = actualMixed,
+                    )
                 } else {
                     throw Exception("rules reapply failed: $rout")
                 }
@@ -354,7 +402,10 @@ object RootProxyManager {
         } catch (e: Exception) {
             val (code, out) = suExec("$BASE/bettbox-proxy.sh restart", 90)
             if (code == 0 && out.contains("RUNNING")) {
-                Result(true, "daemon restarted with new config (hot reload failed: ${e.message})")
+                withPorts(
+                    Result(true, "daemon restarted with new config (hot reload failed: ${e.message})"),
+                    out,
+                )
             } else {
                 Result(false, "reload failed: ${e.message}; restart: $out")
             }
@@ -399,7 +450,7 @@ object RootProxyManager {
         val r = runStartScript()
         return if (r.code == 0 && r.output.contains("RUNNING")) {
             emitProgress("done", percent = 100)
-            Result(true, r.output)
+            withPorts(Result(true, r.output), r.output)
         } else {
             val code = if (r.failure.isNotEmpty()) r.failure
             else classifyStartFailure(r.output)
