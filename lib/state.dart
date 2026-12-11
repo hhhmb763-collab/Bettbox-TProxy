@@ -677,7 +677,7 @@ class GlobalState {
     String value,
   ) {
     final blockRe = RegExp(
-      '^${RegExp.escape(block)}:\\s*$',
+      '^${RegExp.escape(block)}:\\s*\$',
       multiLine: true,
     );
     final blockMatch = blockRe.firstMatch(yaml);
@@ -686,7 +686,7 @@ class GlobalState {
     }
     final rest = yaml.substring(blockMatch.end);
     final fieldRe = RegExp(
-      '^(\\s+)${RegExp.escape(field)}:.*$',
+      '^(\\s+)${RegExp.escape(field)}:.*\$',
       multiLine: true,
     );
     final nextBlock = RegExp(r'^\S', multiLine: true).firstMatch(rest);
@@ -785,7 +785,7 @@ class GlobalState {
     ].join('|');
   }
 
-  Future<({bool ok, String message})> startRootProxy() async {
+  Future<({bool ok, String message, String code})> startRootProxy() async {
     final lists = rootProxyAccessLists();
     final yaml = await buildRootProxyConfigYaml();
     _lastRootProxyConfigHash = _rootProxySyncHash(yaml, lists);
