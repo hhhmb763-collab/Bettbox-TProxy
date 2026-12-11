@@ -137,7 +137,9 @@ clear_rules() {
     while ipt6 -t mangle -C OUTPUT -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -j BETTBOX_MANGLE6; done
     while ipt6 -t mangle -C PREROUTING -j BETTBOX_PRE6; do ipt6 -t mangle -D PREROUTING -j BETTBOX_PRE6; done
     while ipt6 -t filter -C INPUT -j BETTBOX_IN6; do ipt6 -t filter -D INPUT -j BETTBOX_IN6; done
+    while ipt6 -t filter -C OUTPUT -j BETTBOX_OUT6; do ipt6 -t filter -D OUTPUT -j BETTBOX_OUT6; done
     ipt6 -t filter -F BETTBOX_IN6; ipt6 -t filter -X BETTBOX_IN6
+    ipt6 -t filter -F BETTBOX_OUT6; ipt6 -t filter -X BETTBOX_OUT6
     ipt6 -t nat -F BETTBOX_NAT6;    ipt6 -t nat -X BETTBOX_NAT6
     ipt6 -t nat -F BETTBOX_NAT6_P;  ipt6 -t nat -X BETTBOX_NAT6_P
     ipt6 -t mangle -F BETTBOX_MANGLE6; ipt6 -t mangle -X BETTBOX_MANGLE6
@@ -178,6 +180,24 @@ add_owner_return() { # cmd table chain uid (non-essential bypass)
         log "WARN: xt_owner rule failed on this kernel; per-app bypass disabled"
         event "WARN: xt_owner rule failed; per-app bypass/only lists disabled"
     fi
+    return 0
+}
+add_daemon_uid_return() { # cmd table chain
+    # The daemon runs as root. routing-mark exemption only covers
+    # sockets mihomo marks; DNS/DoH/provider/health-check sockets that
+    # miss the mark would be REDIRECT/TPROXYed back into the core and
+    # loop (rules applied but no network). Exempt uid 0 as a backstop,
+    # except port 53 so system DNS (netd) is still hijacked to the
+    # core DNS. Trade-off: other root processes also bypass.
+    [ "$HAS_OWNER" = "1" ] || return 0
+    for proto in tcp udp; do
+        IPT_TRY=1; $1 -t $2 -A $3 -p $proto ! --dport 53 -m owner --uid-owner 0 -j RETURN; rc=$?; IPT_TRY=0
+        if [ $rc -ne 0 ]; then
+            log "WARN: uid-0 daemon bypass rule failed ($proto); relying on routing-mark only"
+            event "WARN: uid-0 daemon bypass failed ($proto); routing-mark only"
+            return 0
+        fi
+    done
     return 0
 }
 add_redirect() { # cmd chain proto dport-or-empty to-port
@@ -249,6 +269,7 @@ add_bypass_rules() {
     cmd=$1; chain=$2; cidrs=$3
     # daemon's own outbound traffic (mihomo routing-mark)
     add_mark_return $cmd nat $chain || return 1
+    add_daemon_uid_return $cmd nat $chain
     if [ -n "$APP_UID" ]; then
         add_owner_return $cmd nat $chain "$APP_UID"
     fi
@@ -311,6 +332,7 @@ apply_rules_v4() {
     [ "$USE_TPROXY" = "1" ] || return 0
     new_chain ipt mangle BETTBOX_MANGLE || return 1
     add_mark_return ipt mangle BETTBOX_MANGLE || return 1
+    add_daemon_uid_return ipt mangle BETTBOX_MANGLE
     if [ -n "$APP_UID" ]; then
         add_owner_return ipt mangle BETTBOX_MANGLE "$APP_UID"
     fi
@@ -399,6 +421,7 @@ apply_rules_v6() {
     [ "$USE_TPROXY" = "1" ] || return 0
     new_chain ipt6 mangle BETTBOX_MANGLE6 || return 1
     add_mark_return ipt6 mangle BETTBOX_MANGLE6 || return 1
+    add_daemon_uid_return ipt6 mangle BETTBOX_MANGLE6
     if [ -n "$APP_UID" ]; then
         add_owner_return ipt6 mangle BETTBOX_MANGLE6 "$APP_UID"
     fi
@@ -441,6 +464,68 @@ apply_rules_v6() {
     fi
     ipt6 -t mangle -I PREROUTING 1 -j BETTBOX_PRE6 || return 1
     return 0
+}
+
+
+# IPv6 fallback when ip6tables nat/mangle takeover is unavailable
+# (ColorOS: nat table does not exist). Letting v6 go direct leaks and,
+# when the v6 route is broken, apps preferring v6 hang with "no
+# network". Instead fast-fail global v6 in the filter table so apps
+# fall back to proxied IPv4. Private/link-local/loopback and the
+# daemon/app/bypass uids stay untouched; tcp/853 (Private DNS) is
+# covered by the same reject.
+apply_ipv6_block() {
+    IPT_DIAG=1
+    new_chain ipt6 filter BETTBOX_OUT6 || return 1
+    add_mark_return ipt6 filter BETTBOX_OUT6 || return 1
+    add_daemon_uid_return ipt6 filter BETTBOX_OUT6
+    if [ -n "$APP_UID" ]; then add_owner_return ipt6 filter BETTBOX_OUT6 "$APP_UID"; fi
+    for uid in $BYPASS_UIDS; do add_owner_return ipt6 filter BETTBOX_OUT6 "$uid"; done
+    for cidr in $PRIVATE_V6; do
+        ipt6 -t filter -A BETTBOX_OUT6 -d "$cidr" -j RETURN || return 1
+    done
+    # IMS/VoWiFi stays direct
+    add_multiport ipt6 filter BETTBOX_OUT6 udp 500,4500 RETURN || return 1
+    IPT_TRY=1; ipt6 -t filter -A BETTBOX_OUT6 -j REJECT --reject-with icmp6-adm-prohibited; rc=$?; IPT_TRY=0
+    if [ $rc -ne 0 ]; then
+        ipt6 -t filter -A BETTBOX_OUT6 -j REJECT || ipt6 -t filter -A BETTBOX_OUT6 -j DROP || return 1
+    fi
+    ipt6 -t filter -I OUTPUT 1 -j BETTBOX_OUT6 || return 1
+    event "IPv6 takeover unavailable; global IPv6 fast-fail blocked (filter REJECT) so apps fall back to proxied IPv4"
+    log "IPv6 blocked via filter REJECT (nat/mangle takeover unavailable); apps fall back to IPv4"
+    return 0
+}
+
+clear_partial_v6() {
+    IPT_DIAG=0
+    while ipt6 -t nat -C OUTPUT -j BETTBOX_NAT6; do ipt6 -t nat -D OUTPUT -j BETTBOX_NAT6; done
+    while ipt6 -t mangle -C OUTPUT -p udp -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -p udp -j BETTBOX_MANGLE6; done
+    while ipt6 -t mangle -C OUTPUT -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -j BETTBOX_MANGLE6; done
+    while ipt6 -t mangle -C PREROUTING -j BETTBOX_PRE6; do ipt6 -t mangle -D PREROUTING -j BETTBOX_PRE6; done
+    while ipt6 -t filter -C INPUT -j BETTBOX_IN6; do ipt6 -t filter -D INPUT -j BETTBOX_IN6; done
+    ipt6 -t filter -F BETTBOX_IN6; ipt6 -t filter -X BETTBOX_IN6
+    ipt6 -t nat -F BETTBOX_NAT6; ipt6 -t nat -X BETTBOX_NAT6
+    ipt6 -t nat -F BETTBOX_NAT6_P; ipt6 -t nat -X BETTBOX_NAT6_P
+    ipt6 -t mangle -F BETTBOX_MANGLE6; ipt6 -t mangle -X BETTBOX_MANGLE6
+    ipt6 -t mangle -F BETTBOX_MANGLE6_P; ipt6 -t mangle -X BETTBOX_MANGLE6_P
+    ipt6 -t mangle -F BETTBOX_PRE6; ipt6 -t mangle -X BETTBOX_PRE6
+    while ip -6 rule del fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE 2>/dev/null; do :; done
+    ip -6 route flush table $ROUTE_TABLE 2>/dev/null
+    return 0
+}
+
+# Full IPv6 handling: takeover if possible, else block. Never leaves
+# partial chains and never silently leaks.
+apply_ipv6() {
+    [ "$ENABLE_IPV6" = "1" ] || return 0
+    if apply_rules_v6; then return 0; fi
+    event "WARN: IPv6 takeover rules failed ($LAST_RULE_ERROR); falling back to IPv6 block"
+    log "WARN: IPv6 takeover failed; falling back to IPv6 block"
+    clear_partial_v6
+    if apply_ipv6_block; then return 0; fi
+    event "WARN: IPv6 block also failed; IPv6 may leak direct"
+    log "WARN: IPv6 block failed; IPv6 may leak direct"
+    return 1
 }
 
 rules_present() {
@@ -591,13 +676,14 @@ start_daemon() {
         listen_port=$REDIR_PORT
         [ "$HAS_REDIR" = "1" ] || listen_port=$TPROXY_PORT
         if grep -qi ":$(printf '%04X' $listen_port) " /proc/net/tcp /proc/net/tcp6 2>/dev/null \
+            && grep -qi ":$(printf '%04X' $DNS_PORT) " /proc/net/udp /proc/net/udp6 2>/dev/null \
             && grep -qi ":$(printf '%04X' $ACTUAL_CONTROLLER_PORT) " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
             log "daemon started pid=$(daemon_pid) controller=127.0.0.1:$ACTUAL_CONTROLLER_PORT"
             return 0
         fi
         i=$((i + 1)); sleep 0.2 2>/dev/null || sleep 1
     done
-    log "ERROR: daemon did not open configured port $listen_port / controller $ACTUAL_CONTROLLER_PORT in time; see $LOG_FILE"
+    log "ERROR: daemon did not open configured port $listen_port / DNS $DNS_PORT / controller $ACTUAL_CONTROLLER_PORT in time; see $LOG_FILE"
     stop_daemon
     return 1
 }
@@ -685,7 +771,7 @@ cmd_watchdog() {
                 log "watchdog: network changed, rewriting rules"
                 clear_rules
                 if apply_rules_v4; then
-                    apply_rules_v6 || log "watchdog: IPv6 rules failed after network change"
+                    apply_ipv6 || log "watchdog: IPv6 handling failed after network change"
                     event "watchdog: rules rewritten after network change"
                 else
                     event "FAILED: watchdog: rules rewrite after network change failed, will retry"
@@ -700,13 +786,51 @@ cmd_watchdog() {
             log "watchdog: daemon/rules down, restarting"
             clear_rules
             if start_daemon && apply_rules_v4; then
-                apply_rules_v6 || log "watchdog: IPv6 rules failed"
+                apply_ipv6 || log "watchdog: IPv6 handling failed"
             else
                 log "watchdog: restart failed, retry in 10s"
                 clear_rules
             fi
         fi
     done
+}
+
+# Post-apply connectivity self-check. Rules that black-hole traffic
+# must not stay up: verify DNS listen socket, controller listen
+# socket, and (best-effort, when wget exists) an end-to-end HTTP 204
+# through the transparent path / mixed-port. Returns nonzero with
+# SELF_CHECK_FAIL set to the failing item.
+SELF_CHECK_FAIL=""
+self_check() {
+    SELF_CHECK_FAIL=""
+    if ! grep -qi ":$(printf '%04X' $DNS_PORT) " /proc/net/udp /proc/net/udp6 2>/dev/null; then
+        SELF_CHECK_FAIL="DNS listen udp/$DNS_PORT not up"
+        return 1
+    fi
+    if ! grep -qi ":$(printf '%04X' $CONTROLLER_PORT) " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+        SELF_CHECK_FAIL="controller 127.0.0.1:$CONTROLLER_PORT not listening"
+        return 1
+    fi
+    if command -v wget >/dev/null 2>&1; then
+        ok=0; attempt=1
+        while [ $attempt -le 2 ]; do
+            if command -v timeout >/dev/null 2>&1; then
+                http_proxy="http://127.0.0.1:$MIXED_PORT" timeout 8 wget -q -O /dev/null http://connectivitycheck.gstatic.com/generate_204 2>/dev/null && ok=1
+            else
+                http_proxy="http://127.0.0.1:$MIXED_PORT" wget -q -O /dev/null http://connectivitycheck.gstatic.com/generate_204 2>/dev/null && ok=1
+            fi
+            [ "$ok" = "1" ] && break
+            attempt=$((attempt + 1)); sleep 2
+        done
+        if [ "$ok" != "1" ]; then
+            SELF_CHECK_FAIL="outbound connectivity via core failed (generate_204 through mixed-port $MIXED_PORT)"
+            return 1
+        fi
+        event "self-check ok: DNS udp/$DNS_PORT, controller $CONTROLLER_PORT, outbound generate_204"
+    else
+        event "self-check ok: DNS udp/$DNS_PORT, controller $CONTROLLER_PORT (wget missing, outbound check skipped)"
+    fi
+    return 0
 }
 
 cmd_start() {
@@ -758,22 +882,13 @@ cmd_start() {
         clear_rules; stop_daemon
         return 1
     fi
-    if ! apply_rules_v6; then
-        # IPv6 is best-effort: keep IPv4 proxying, warn loudly about leak.
-        event "WARN: IPv6 rules failed, IPv6 may leak direct"
-        log "WARN: IPv6 rules failed (kernel ip6tables/nat66/TPROXY?), IPv6 traffic may leak direct"
-        # remove any partial v6 chains
-        while ipt6 -t nat -C OUTPUT -j BETTBOX_NAT6; do ipt6 -t nat -D OUTPUT -j BETTBOX_NAT6; done
-        while ipt6 -t mangle -C OUTPUT -p udp -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -p udp -j BETTBOX_MANGLE6; done
-    while ipt6 -t mangle -C OUTPUT -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -j BETTBOX_MANGLE6; done
-        while ipt6 -t mangle -C PREROUTING -j BETTBOX_PRE6; do ipt6 -t mangle -D PREROUTING -j BETTBOX_PRE6; done
-        while ipt6 -t filter -C INPUT -j BETTBOX_IN6; do ipt6 -t filter -D INPUT -j BETTBOX_IN6; done
-        ipt6 -t filter -F BETTBOX_IN6; ipt6 -t filter -X BETTBOX_IN6
-        ipt6 -t nat -F BETTBOX_NAT6; ipt6 -t nat -X BETTBOX_NAT6
-        ipt6 -t nat -F BETTBOX_NAT6_P; ipt6 -t nat -X BETTBOX_NAT6_P
-        ipt6 -t mangle -F BETTBOX_MANGLE6; ipt6 -t mangle -X BETTBOX_MANGLE6
-        ipt6 -t mangle -F BETTBOX_MANGLE6_P; ipt6 -t mangle -X BETTBOX_MANGLE6_P
-        ipt6 -t mangle -F BETTBOX_PRE6; ipt6 -t mangle -X BETTBOX_PRE6
+    apply_ipv6 || log "WARN: IPv6 handling failed; IPv6 may leak direct"
+    echo "STAGE:selfCheck"
+    if ! self_check; then
+        event "FAILED: self-check failed ($SELF_CHECK_FAIL); rolling back rules and stopping daemon so network is restored"
+        log "ERROR: self-check failed: $SELF_CHECK_FAIL; rolling back to restore network"
+        clear_rules; stop_daemon
+        return 1
     fi
     start_watchdog
     if [ "$HAS_REDIR" = "1" ] && [ "$USE_TPROXY" = "1" ]; then
@@ -905,7 +1020,7 @@ cmd_rules() {
         clear_rules
         return 1
     fi
-    apply_rules_v6 || log "rules reapply: IPv6 rules failed"
+    apply_ipv6 || log "rules reapply: IPv6 handling failed"
     event "rules reapplied"
     echo "RULES_OK"
     return 0

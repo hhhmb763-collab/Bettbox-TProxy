@@ -288,6 +288,7 @@ object RootProxyManager {
             when {
                 line.contains("STAGE:applyingRules") -> emitProgress("applyingRules")
                 line.contains("STAGE:startingDaemon") -> emitProgress("startingDaemon")
+                line.contains("STAGE:selfCheck") -> emitProgress("selfCheck")
             }
         }
     }

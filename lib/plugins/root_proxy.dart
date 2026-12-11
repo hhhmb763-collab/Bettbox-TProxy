@@ -51,6 +51,7 @@ class RootProxyProgress {
       ),
       'startingDaemon' => t('正在启动守护进程…', 'Starting daemon…'),
       'applyingRules' => t('正在写入透明代理规则…', 'Applying proxy rules…'),
+      'selfCheck' => t('正在自检连通性…', 'Checking connectivity…'),
       'done' => t('启动成功', 'Started'),
       'failed' => t('启动失败', 'Start failed'),
       _ => stage,
