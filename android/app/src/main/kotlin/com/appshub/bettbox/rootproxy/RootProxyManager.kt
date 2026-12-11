@@ -169,17 +169,16 @@ object RootProxyManager {
         return out
     }
 
-    private fun bundledKernelVersion(): String =
-        runCatching {
-            context.assets.open("rootproxy/mihomo-version.txt")
-                .bufferedReader().readText().trim()
-        }.getOrDefault("")
-
     /**
      * Install scripts (+ config/proxy.conf when given) into /data/adb/bettbox.
-     * The bundled mihomo binary is only (re)installed when missing or when
-     * its recorded version differs from the bundled one, so a kernel update
-     * done in-app is not silently downgraded by the next start.
+     * The APK does NOT bundle a mihomo core: the binary at $BASE/mihomo is
+     * installed only by an explicit user action (in-app download or local
+     * import, see [updateKernel]/[importKernel]) and is never touched here.
+     * Callers that pass a config (start/autostart/reload) get a
+     * kernelMissing result when no core is installed yet, after the
+     * scripts/config have been synced so an import can validate against
+     * the current config. Probe-only callers (config == null) just sync
+     * the scripts.
      */
     fun installFiles(
         configYaml: String?,
@@ -190,51 +189,14 @@ object RootProxyManager {
         emitProgress("preparingCore")
         val proxyScript = stageAsset("bettbox-proxy.sh")
         val serviceScript = stageAsset("bettbox-service.sh")
-        val staged = mutableListOf(proxyScript, serviceScript)
 
         var configFile: File? = null
         if (configYaml != null) {
             configFile = File(stageDir(), "config.yaml").apply { writeText(configYaml) }
-            staged += configFile
         }
         var confFile: File? = null
         if (proxyConf != null) {
             confFile = File(stageDir(), "proxy.conf").apply { writeText(proxyConf) }
-            staged += confFile
-        }
-
-        val bundled = bundledKernelVersion()
-        val (_, installedVersion) = suExec("cat $BASE/mihomo-version.txt 2>/dev/null; test -x $BASE/mihomo && echo BIN_OK")
-        val needBinary = !installedVersion.contains("BIN_OK") ||
-            (bundled.isNotEmpty() && !installedVersion.contains(bundled) &&
-                compareVersions(installedVersion.lineSequence().firstOrNull()?.trim() ?: "", bundled) < 0)
-
-        var binaryGz: File? = null
-        var binaryVersion = bundled
-        if (needBinary) {
-            // Prefer the bundled core (no network, no wait). Only when the
-            // asset is missing/corrupt do we download, with progress.
-            binaryGz = runCatching { stageAsset("mihomo-arm64.gz") }
-                .getOrNull()?.takeIf { it.length() > 1_000_000 }
-            if (binaryGz == null && configYaml == null) {
-                // Probe-only callers (environment check) must not trigger
-                // a surprise download; start paths pass a config.
-                return Result(
-                    false,
-                    "Mihomo core is missing; it will be downloaded on start.",
-                    "kernelMissing",
-                )
-            }
-            if (binaryGz == null) {
-                appendEvent("core missing and no bundled asset: downloading latest mihomo")
-                val downloaded = downloadKernelGz(mixedPort)
-                if (!downloaded.ok) return downloaded
-                binaryVersion = downloaded.message
-                binaryGz = File(stageDir(), "mihomo-download.gz")
-            } else {
-                emitProgress("preparingCore", message = "extracting bundled core $bundled")
-            }
-            staged += binaryGz
         }
 
         val sb = StringBuilder()
@@ -245,13 +207,6 @@ object RootProxyManager {
         sb.appendLine("chmod 755 $BASE/bettbox-proxy.sh $BASE/bettbox-service.sh")
         if (configFile != null) sb.appendLine("cp ${configFile.absolutePath} $BASE/config.yaml && chmod 600 $BASE/config.yaml")
         if (confFile != null) sb.appendLine("cp ${confFile.absolutePath} $BASE/proxy.conf && chmod 644 $BASE/proxy.conf")
-        if (binaryGz != null) {
-            sb.appendLine("gzip -dc ${binaryGz.absolutePath} > $BASE/mihomo.new")
-            sb.appendLine("chmod 755 $BASE/mihomo.new")
-            sb.appendLine("$BASE/mihomo.new -v >/dev/null")
-            sb.appendLine("mv $BASE/mihomo.new $BASE/mihomo")
-            sb.appendLine("echo '$binaryVersion' > $BASE/mihomo-version.txt")
-        }
         if (homeDir != null) {
             // Sync data the daemon needs under /data/adb/bettbox so boot
             // autostart never depends on credential-encrypted app storage:
@@ -264,12 +219,19 @@ object RootProxyManager {
             sb.appendLine("cp -a $homeDir/profiles $BASE/home/ 2>/dev/null || true")
             sb.appendLine("cp $homeDir/cache.db $BASE/cache.db 2>/dev/null || true")
         }
+        sb.appendLine("if [ -x $BASE/mihomo ]; then echo BIN_OK; else echo BIN_MISSING; fi")
         sb.appendLine("echo INSTALL_OK")
         val (code, out) = suExec(sb.toString(), 120)
-        return if (code == 0 && out.contains("INSTALL_OK")) {
-            Result(true, "installed")
-        } else {
-            Result(false, "install failed (code=$code): $out")
+        return when {
+            code != 0 || !out.contains("INSTALL_OK") ->
+                Result(false, "install failed (code=$code): $out")
+            configYaml != null && out.contains("BIN_MISSING") -> Result(
+                false,
+                "Mihomo core is not installed. Download it in the app or " +
+                    "import a local arm64 binary first (the APK does not bundle a core).",
+                "kernelMissing",
+            )
+            else -> Result(true, "installed")
         }
     }
 
@@ -424,6 +386,14 @@ object RootProxyManager {
             return root
         }
         appendEvent("tile: cold start")
+        if (!kernelStatus().first) {
+            val message = "Mihomo core is not installed. Open Bettbox TProxy and " +
+                "download the core or import a local arm64 binary first."
+            appendEvent("FAILED: tile cold start (kernelMissing)")
+            emitProgress("failed", message = message)
+            notifyStartFailure(message, "kernelMissing")
+            return Result(false, message, "kernelMissing")
+        }
         val r = runStartScript()
         return if (r.code == 0 && r.output.contains("RUNNING")) {
             emitProgress("done", percent = 100)
@@ -461,6 +431,9 @@ object RootProxyManager {
                 "rootDenied", "rootTimeout", "noSu" ->
                     if (zh) "透明代理启动失败：未获得 root 权限"
                     else "Transparent proxy failed: root not granted"
+                "kernelMissing" ->
+                    if (zh) "透明代理未启动：未安装 Mihomo 核心"
+                    else "Transparent proxy not started: Mihomo core not installed"
                 else ->
                     if (zh) "透明代理启动失败" else "Transparent proxy failed to start"
             }
@@ -474,6 +447,9 @@ object RootProxyManager {
                 "noSu" ->
                     if (zh) "未找到 su，设备可能未 root。"
                     else "No su binary found; the device may not be rooted."
+                "kernelMissing" ->
+                    if (zh) "APK 不含核心，请打开 App 在设置里下载核心或导入本地 arm64 二进制。"
+                    else "The APK does not bundle a core; open the app to download it or import a local arm64 binary."
                 else -> message.lineSequence()
                     .lastOrNull { it.contains("ERROR") } ?: message.take(160)
             }
@@ -537,6 +513,7 @@ object RootProxyManager {
             val (code, out) = suExec(
                 """
                 set -e
+                if [ ! -x $BASE/mihomo ]; then echo NO_KERNEL; exit 4; fi
                 if [ ! -f $BASE/config.yaml ]; then echo NO_CONFIG; exit 3; fi
                 mkdir -p /data/adb/service.d
                 cp $BASE/bettbox-service.sh $SERVICE_D_SCRIPT
@@ -548,6 +525,7 @@ object RootProxyManager {
             )
             return when {
                 code == 0 && out.contains("AUTOSTART_ON") -> Result(true, out)
+                out.contains("NO_KERNEL") -> Result(false, "Mihomo core is not installed yet: download it in the app or import a local binary before enabling autostart.", "kernelMissing")
                 out.contains("NO_CONFIG") -> Result(false, "No daemon config yet: start the transparent proxy once first, then enable autostart.")
                 else -> Result(false, "enable autostart failed (code=$code): $out")
             }
@@ -565,15 +543,207 @@ object RootProxyManager {
     }
 
     // ---------------------------------------------------- kernel update ----
-    fun currentKernelVersion(): String {
+    /** Installed core version, "" when no core is installed. */
+    fun currentKernelVersion(): String = kernelStatus().second
+
+    /**
+     * (installed, version, source) of $BASE/mihomo. Source is "download",
+     * "import" or "" for cores installed before source tracking existed.
+     */
+    fun kernelStatus(): Triple<Boolean, String, String> {
         val (_, out) = suExec(
-            "cat $BASE/mihomo-version.txt 2>/dev/null; $BASE/mihomo -v 2>/dev/null | head -1",
+            "if [ -x $BASE/mihomo ]; then echo BIN_OK; else echo BIN_MISSING; fi; " +
+                "echo VER=\$(cat $BASE/mihomo-version.txt 2>/dev/null); " +
+                "echo SRC=\$(cat $BASE/mihomo-source.txt 2>/dev/null); " +
+                "$BASE/mihomo -v 2>/dev/null | head -1",
             30,
         )
-        val fromFile = out.lineSequence().firstOrNull()?.trim().orEmpty()
-        if (fromFile.startsWith("v")) return fromFile
-        val parsed = Regex("""v\d+\.\d+\.\d+""").find(out)?.value
-        return parsed ?: bundledKernelVersion()
+        val installed = out.contains("BIN_OK")
+        if (!installed) return Triple(false, "", "")
+        val fromFile = out.lineSequence()
+            .firstOrNull { it.startsWith("VER=") }?.removePrefix("VER=")?.trim().orEmpty()
+        val version = if (fromFile.startsWith("v")) fromFile
+        else Regex("""v\d+\.\d+\.\d+""").find(out)?.value ?: ""
+        val source = out.lineSequence()
+            .firstOrNull { it.startsWith("SRC=") }?.removePrefix("SRC=")?.trim().orEmpty()
+        return Triple(true, version, source)
+    }
+
+    /**
+     * Import a user-picked local mihomo binary (raw ELF or .gz) as the
+     * core. Validates ELF64 arm64 (e_machine=183), runs -v for the
+     * version and, when a daemon config exists, -t against it. The old
+     * core is backed up before replacement and restored if the daemon
+     * fails to restart; any validation failure leaves it untouched.
+     * A running daemon is restarted onto the new core.
+     */
+    fun importKernel(sourcePath: String): Result {
+        val root = requestRoot()
+        if (!root.ok) {
+            emitProgress("failed", message = root.message)
+            return root
+        }
+        emitProgress("preparingCore", message = "importing local core")
+        val source = File(sourcePath)
+        if (!source.isFile || source.length() < 1_000_000) {
+            return Result(
+                false,
+                "Import failed: file missing or too small (${source.length()} bytes). " +
+                    "Pick a Mihomo android-arm64 binary or its .gz.",
+                "kernelImportFailed",
+            )
+        }
+        val binFile = File(stageDir(), "mihomo.import")
+        try {
+            val magic = ByteArray(2)
+            source.inputStream().use { it.read(magic) }
+            val isGzip = magic[0] == 0x1f.toByte() && magic[1] == 0x8b.toByte()
+            if (isGzip) {
+                GZIPInputStream(source.inputStream()).use { input ->
+                    FileOutputStream(binFile).use { input.copyTo(it) }
+                }
+            } else {
+                source.inputStream().use { input ->
+                    FileOutputStream(binFile).use { input.copyTo(it) }
+                }
+            }
+        } catch (e: Exception) {
+            return Result(false, "Import failed: cannot read/decompress file: ${e.message}", "kernelImportFailed")
+        }
+        // ELF header: magic, EI_CLASS=2 (64-bit), EI_DATA=1 (little-endian),
+        // e_machine at offset 18 (LE u16) must be 183 (AArch64).
+        val header = ByteArray(20)
+        val headerRead = runCatching {
+            binFile.inputStream().use { it.read(header) }
+        }.getOrDefault(0)
+        val machine = if (headerRead >= 20) {
+            (header[18].toInt() and 0xff) or ((header[19].toInt() and 0xff) shl 8)
+        } else -1
+        val isElfArm64 = headerRead >= 20 &&
+            header[0] == 0x7f.toByte() && header[1] == 'E'.code.toByte() &&
+            header[2] == 'L'.code.toByte() && header[3] == 'F'.code.toByte() &&
+            header[4] == 2.toByte() && header[5] == 1.toByte() && machine == 183
+        if (!isElfArm64 || binFile.length() < 1_000_000) {
+            appendEvent("FAILED: core import rejected (not ELF64 arm64, e_machine=$machine, ${binFile.length()} bytes)")
+            emitProgress("failed", message = "not an arm64 ELF binary")
+            return Result(
+                false,
+                "Import failed: not a 64-bit ARM (arm64) ELF binary " +
+                    "(e_machine=$machine, expected 183). Existing core kept.",
+                "kernelImportFailed",
+            )
+        }
+
+        val wasRunning = isRunning()
+        val (_, oldVersion, oldSource) = kernelStatus()
+        // Verify with the new binary before touching the installed one.
+        val verify = suExec(
+            """
+            set -e
+            mkdir -p $BASE/run $BASE/logs
+            cp '${binFile.absolutePath}' $BASE/mihomo.new
+            chmod 755 $BASE/mihomo.new
+            $BASE/mihomo.new -v
+            if [ -f $BASE/config.yaml ]; then
+                $BASE/mihomo.new -t -d $BASE -f $BASE/config.yaml
+                echo CONFIG_TEST_OK
+            else
+                echo CONFIG_TEST_SKIPPED
+            fi
+            echo VERIFY_OK
+            """.trimIndent(),
+            60,
+        )
+        val version = Regex("""v\d+\.\d+\.\d+""").find(verify.second)?.value
+        if (verify.first != 0 || !verify.second.contains("VERIFY_OK") || version == null) {
+            suExec("rm -f $BASE/mihomo.new", 30)
+            appendEvent("FAILED: core import verification failed, kept ${oldVersion.ifEmpty { "none" }}")
+            emitProgress("failed", message = "imported core failed verification")
+            return Result(
+                false,
+                "Import failed: the binary did not pass -v / config -t verification, " +
+                    "existing core kept. Details: ${verify.second.take(400)}",
+                "kernelImportFailed",
+            )
+        }
+        val configNote = if (verify.second.contains("CONFIG_TEST_SKIPPED")) {
+            " (no daemon config yet, config -t test skipped)"
+        } else ""
+
+        val swap = suExec(
+            """
+            set -e
+            [ -f $BASE/mihomo ] && cp $BASE/mihomo $BASE/mihomo.bak || true
+            mv $BASE/mihomo.new $BASE/mihomo
+            chmod 755 $BASE/mihomo
+            echo '$version' > $BASE/mihomo-version.txt
+            echo 'import' > $BASE/mihomo-source.txt
+            echo SWAP_OK
+            """.trimIndent(),
+            60,
+        )
+        if (swap.first != 0 || !swap.second.contains("SWAP_OK")) {
+            suExec("rm -f $BASE/mihomo.new", 30)
+            return Result(false, "Import failed while installing, existing core kept: ${swap.second}", "kernelImportFailed")
+        }
+
+        if (wasRunning) {
+            val restart = suExec("$BASE/bettbox-proxy.sh restart", 90)
+            if (restart.first != 0 || !restart.second.contains("RUNNING")) {
+                val rollback = suExec(
+                    """
+                    cp $BASE/mihomo.bak $BASE/mihomo
+                    chmod 755 $BASE/mihomo
+                    echo '$oldVersion' > $BASE/mihomo-version.txt
+                    echo '$oldSource' > $BASE/mihomo-source.txt
+                    $BASE/bettbox-proxy.sh restart
+                    """.trimIndent(),
+                    90,
+                )
+                appendEvent("FAILED: imported core $version failed to start, rolled back to $oldVersion")
+                emitProgress("failed", message = "imported core failed to start, rolled back")
+                return Result(
+                    false,
+                    "Imported core $version failed to start; rolled back to $oldVersion " +
+                        "(rollback: ${rollback.second.take(200)})",
+                    "kernelImportFailed",
+                )
+            }
+        }
+        appendEvent("kernel imported from local file: ${oldVersion.ifEmpty { "none" }} -> $version" + if (wasRunning) " (daemon restarted)" else "")
+        emitProgress("done", percent = 100, message = version)
+        return Result(
+            true,
+            "Core imported: $version (local import)$configNote" +
+                if (wasRunning) ", daemon restarted" else "",
+        )
+    }
+
+    /**
+     * Delete the installed core. A running daemon is stopped first
+     * (rules cleared) and boot autostart is removed, so the device is
+     * never left with rules pointing at a missing core. Config, scripts
+     * and logs are kept.
+     */
+    fun deleteKernel(): Result {
+        val root = requestRoot()
+        if (!root.ok) return root
+        val (code, out) = suExec(
+            """
+            if [ -x $BASE/bettbox-proxy.sh ]; then $BASE/bettbox-proxy.sh stop || true; fi
+            rm -f $SERVICE_D_SCRIPT $BASE/autostart
+            rm -f $BASE/mihomo $BASE/mihomo.bak $BASE/mihomo.new $BASE/mihomo-version.txt $BASE/mihomo-source.txt
+            mkdir -p $BASE/logs
+            echo "\$(date '+%Y-%m-%d %H:%M:%S') kernel deleted by user (daemon stopped, rules cleared, autostart removed)" >> $BASE/logs/startup.log
+            echo KERNEL_DELETED
+            """.trimIndent(),
+            60,
+        )
+        return if (code == 0 && out.contains("KERNEL_DELETED")) {
+            Result(true, "Core deleted. Daemon stopped, rules cleared, boot autostart removed.")
+        } else {
+            Result(false, "delete core failed (code=$code): $out")
+        }
     }
 
     /**
@@ -647,47 +817,6 @@ object RootProxyManager {
     private fun httpGet(url: String, mixedPort: Int, preferProxy: Boolean): ByteArray =
         httpDownload(url, mixedPort, preferProxy)
 
-    /**
-     * Download the latest mihomo arm64 .gz into the stage dir as
-     * mihomo-download.gz, emitting downloadingCore progress. Used when
-     * the core is missing at start time (and no bundled asset exists).
-     * Result.message carries the downloaded tag on success.
-     */
-    fun downloadKernelGz(mixedPort: Int): Result {
-        val latest = latestKernelVersion(mixedPort)
-        if (!latest.ok) {
-            emitProgress("failed", message = latest.message)
-            return Result(false, latest.message, "downloadFailed")
-        }
-        val tag = latest.message
-        val asset = "mihomo-android-arm64-v8-$tag.gz"
-        val url = "https://github.com/MetaCubeX/mihomo/releases/download/$tag/$asset"
-        appendEvent("downloading core $tag (missing at start)")
-        emitProgress("downloadingCore", percent = 0, downloaded = 0, message = tag)
-        return try {
-            val bytes = httpDownload(url, mixedPort, preferProxy = isRunning()) { downloaded, total ->
-                emitProgress(
-                    "downloadingCore",
-                    percent = if (total > 0) (downloaded * 100 / total).toInt() else -1,
-                    downloaded = downloaded,
-                    total = total,
-                    message = tag,
-                )
-            }
-            if (bytes.size < 1_000_000) {
-                throw Exception("downloaded core too small (${bytes.size} bytes)")
-            }
-            File(stageDir(), "mihomo-download.gz").writeBytes(bytes)
-            appendEvent("core download complete: $tag (${bytes.size} bytes)")
-            emitProgress("preparingCore", percent = 100, message = tag)
-            Result(true, tag)
-        } catch (e: Exception) {
-            appendEvent("FAILED: core download $tag: ${e.message}")
-            emitProgress("failed", message = "core download failed: ${e.message}")
-            Result(false, "core download failed: ${e.message}", "downloadFailed")
-        }
-    }
-
     fun latestKernelVersion(mixedPort: Int): Result {
         return try {
             val body = httpGet(
@@ -717,7 +846,9 @@ object RootProxyManager {
 
     /**
      * Download latest mihomo arm64, verify, backup, replace, restart daemon
-     * if it was running; roll back on any failure after replacement.
+     * if it was running; roll back on any failure after replacement. This
+     * is also the first-install path (no core yet): it is only ever called
+     * after an explicit user choice, never silently at start time.
      */
     fun updateKernel(mixedPort: Int): Result {
         val root = requestRoot()
@@ -736,7 +867,7 @@ object RootProxyManager {
         val url = "https://github.com/MetaCubeX/mihomo/releases/download/$tag/$asset"
         val gzFile = File(stageDir(), asset)
         val binFile = File(stageDir(), "mihomo.new")
-        appendEvent("downloading core update $tag (current $current)")
+        appendEvent("downloading core $tag (current ${current.ifEmpty { "none, first install" }})")
         emitProgress("downloadingCore", percent = 0, downloaded = 0, message = tag)
         try {
             val bytes = httpDownload(url, mixedPort, preferProxy = isRunning()) { downloaded, total ->
@@ -769,6 +900,7 @@ object RootProxyManager {
         emitProgress("preparingCore", percent = 100, message = tag)
 
         val wasRunning = isRunning()
+        val oldSource = kernelStatus().third
         // Verify the new binary runs before touching the installed one.
         val verify = suExec(
             """
@@ -796,6 +928,7 @@ object RootProxyManager {
             mv $BASE/mihomo.new $BASE/mihomo
             chmod 755 $BASE/mihomo
             echo '$tag' > $BASE/mihomo-version.txt
+            echo 'download' > $BASE/mihomo-source.txt
             echo SWAP_OK
             """.trimIndent(),
             60,
@@ -813,6 +946,7 @@ object RootProxyManager {
                     cp $BASE/mihomo.bak $BASE/mihomo
                     chmod 755 $BASE/mihomo
                     echo '$current' > $BASE/mihomo-version.txt
+                    echo '$oldSource' > $BASE/mihomo-source.txt
                     $BASE/bettbox-proxy.sh restart
                     """.trimIndent(),
                     90,
@@ -824,8 +958,14 @@ object RootProxyManager {
                 )
             }
         }
-        appendEvent("kernel updated: $current -> $tag" + if (wasRunning) " (daemon restarted)" else "")
-        return Result(true, "kernel updated: $current -> $tag" + if (wasRunning) " (daemon restarted)" else "")
+        appendEvent("kernel downloaded: ${current.ifEmpty { "none" }} -> $tag" + if (wasRunning) " (daemon restarted)" else "")
+        emitProgress("done", percent = 100, message = tag)
+        return Result(
+            true,
+            (if (current.isEmpty()) "core downloaded and installed: $tag"
+            else "kernel updated: $current -> $tag") +
+                if (wasRunning) " (daemon restarted)" else "",
+        )
     }
 
     // ------------------------------------------------------ startup log --

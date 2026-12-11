@@ -356,6 +356,13 @@ cmd_watchdog() {
         rotate_log
         sleep 10
         [ -f "$BASE/run/desired" ] || break
+        if [ ! -x "$BIN" ]; then
+            event "FAILED: watchdog: core $BIN missing, clearing rules and stopping watchdog"
+            log "ERROR: core $BIN missing, clearing rules"
+            clear_rules
+            rm -f "$BASE/run/desired"
+            return 1
+        fi
         if ! daemon_alive || ! rules_present; then
             event "watchdog: daemon/rules down, restarting"
             log "watchdog: daemon/rules down, restarting"
@@ -378,6 +385,13 @@ cmd_start() {
         log "already running pid=$(daemon_pid)"
         echo "RUNNING $(daemon_pid)"
         return 0
+    fi
+    if [ ! -x "$BIN" ]; then
+        # No core (APK does not bundle one): never write rules pointing at
+        # a missing daemon, that would black-hole traffic.
+        event "FAILED: core $BIN missing or not executable; download it in the app or import a local arm64 binary. No iptables rules written."
+        log "ERROR: $BIN missing or not executable; no rules written"
+        return 1
     fi
     clear_rules
     echo "STAGE:startingDaemon"
@@ -441,6 +455,11 @@ cmd_boot() {
     # Called from /data/adb/service.d/bettbox.sh (late_start service).
     event "boot autostart triggered (service.d)"
     [ -f "$AUTOSTART_FLAG" ] || { event "autostart flag off, skip"; log "autostart flag off, skip"; return 0; }
+    if [ ! -x "$BIN" ]; then
+        event "FAILED: boot autostart: core $BIN missing or not executable; open the app to download/import it. No iptables rules written."
+        log "ERROR: boot autostart: $BIN missing; no rules written"
+        return 1
+    fi
     # wait for boot completed (max ~120s)
     i=0
     while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ $i -lt 60 ]; do

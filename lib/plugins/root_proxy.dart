@@ -311,6 +311,52 @@ class RootProxy {
   }
 
   // ------------------------------------------------------ kernel update --
+  // The APK does not bundle a mihomo core. It is installed only by an
+  // explicit user choice: [kernelUpdate] (download latest arm64) or
+  // [kernelImport] (local binary/.gz). Nothing downloads silently.
+  /// (installed, version, source) — source: 'download' | 'import' | ''.
+  static Future<({bool installed, String version, String source})>
+  kernelStatus() async {
+    try {
+      final res = await _invoke('kernelStatus', {});
+      return (
+        installed: res['installed'] == true,
+        version: res['version']?.toString() ?? '',
+        source: res['source']?.toString() ?? '',
+      );
+    } catch (_) {
+      return (installed: false, version: '', source: '');
+    }
+  }
+
+  /// Import a local mihomo arm64 binary (raw ELF or .gz) picked by the
+  /// user. Native side validates ELF arm64, -v and config -t, backs up
+  /// the old core and restarts a running daemon (rollback on failure).
+  static Future<({bool ok, String message, String version, String code})>
+  kernelImport(String path) async {
+    progress.value = const RootProxyProgress(stage: 'preparingCore');
+    try {
+      final res = await _invoke('kernelImport', {'path': path});
+      return (
+        ok: res['ok'] == true,
+        message: res['message']?.toString() ?? '',
+        version: res['version']?.toString() ?? '',
+        code: res['code']?.toString() ?? '',
+      );
+    } finally {
+      if (progress.value?.isActive ?? false) clearProgress();
+    }
+  }
+
+  /// Delete the core; native side stops the daemon, clears rules and
+  /// removes boot autostart first.
+  static Future<({bool ok, String message})> kernelDelete() async {
+    final res = await _invoke('kernelDelete', {});
+    final ok = res['ok'] == true;
+    if (ok) await setAutostartPref(false);
+    return (ok: ok, message: res['message']?.toString() ?? '');
+  }
+
   static Future<String> kernelCurrentVersion() async {
     final res = await _invoke('kernelCurrentVersion', {});
     return res['version']?.toString() ?? '';
@@ -350,11 +396,14 @@ class RootProxy {
     }
   }
 
-  /// Auto-update: at most once per day, only when the toggle is on.
+  /// Auto-update: at most once per day, only when the toggle is on and
+  /// a core is already installed — the first download always needs an
+  /// explicit user confirmation, never happens silently here.
   /// Returns a user-facing message when an update was installed/failed,
   /// or null when nothing was done.
   static Future<String?> maybeAutoUpdateKernel(int mixedPort) async {
     if (!supported || !await kernelAutoUpdate) return null;
+    if (!(await kernelStatus()).installed) return null;
     final prefs = await _prefs;
     final last = prefs.getInt(_kernelLastCheckKey) ?? 0;
     final now = DateTime.now().millisecondsSinceEpoch;

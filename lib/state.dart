@@ -29,6 +29,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'common/common.dart';
 import 'controller.dart';
+import 'views/root_proxy_core.dart';
 import 'views/root_proxy_logs.dart';
 import 'models/models.dart';
 
@@ -860,6 +861,22 @@ class GlobalState {
     if (system.isAndroid && await RootProxy.enabled) {
       // Transparent mode: root daemon instead of VpnService TUN. The
       // embedded core stays listener-less to avoid port conflicts.
+      // The APK bundles no daemon core: when missing, the user must
+      // explicitly choose download/import here — never a silent
+      // download. Cancelling leaves the proxy stopped, said out loud.
+      final mixedPort = config.patchClashConfig.mixedPort > 0
+          ? config.patchClashConfig.mixedPort
+          : 7890;
+      if (!await ensureRootProxyCore(mixedPort: mixedPort)) {
+        final zh = _isZhLocale;
+        final message = zh
+            ? '未安装 Mihomo 核心，透明代理未启动。可在「设置 → 内核管理」下载核心或导入本地 arm64 二进制。'
+            : 'Mihomo core is not installed, so the transparent proxy was not '
+                  'started. Download it or import a local arm64 binary in '
+                  'Settings → Kernel management.';
+        showNotifier(message);
+        throw Exception(message);
+      }
       // Failures are never silent: alert dialog with reason, retry and
       // a jump to the transparent-proxy logs.
       while (true) {
@@ -995,10 +1012,10 @@ class GlobalState {
       'downloadFailed' => (
         t('核心下载失败', 'Core download failed'),
         t(
-          'Mihomo 核心缺失且下载失败，透明代理无法启动。\n\n'
-              '请检查网络后重试；下载会优先走当前代理，失败后直连重试。',
-          'The Mihomo core is missing and its download failed.\n\n'
-              'Check the network and retry; the download prefers the current proxy and falls back to direct.',
+          'Mihomo 核心下载失败，透明代理无法启动。\n\n'
+              '请检查网络后重试，或在「设置 → 内核管理」导入本地 arm64 二进制。',
+          'Downloading the Mihomo core failed.\n\n'
+              'Check the network and retry, or import a local arm64 binary in Settings → Kernel management.',
         ),
       ),
       'portInUse' => (
@@ -1032,8 +1049,8 @@ class GlobalState {
       'kernelMissing' => (
         t('核心缺失', 'Core missing'),
         t(
-          'Mihomo 核心文件缺失或不可执行。重试会重新准备/下载核心。',
-          'The Mihomo core binary is missing or not executable. Retrying will prepare/download it again.',
+          'Mihomo 核心未安装（APK 不内置核心）。请在「设置 → 内核管理」下载核心或导入本地 arm64 二进制后再启动。',
+          'The Mihomo core is not installed (the APK does not bundle one). Download it or import a local arm64 binary in Settings → Kernel management, then start again.',
         ),
       ),
       _ => (

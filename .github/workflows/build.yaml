@@ -1,6 +1,7 @@
 name: build
 
-# Bettbox-TProxy: release arm64 APK only.
+# Bettbox-TProxy: release arm64 APK only. The APK does not bundle a
+# Mihomo core; users download/import it in-app on first use.
 on:
   push:
     tags:
@@ -11,6 +12,7 @@ env:
   GRADLE_OPTS: -Dorg.gradle.vfs.watch=false
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
   SENTRY_BACKEND: none
+  NDK_VERSION: '28.2.13676358'
 
 jobs:
   build:
@@ -23,33 +25,73 @@ jobs:
         with:
           fetch-depth: 1
 
+      # ---- caches (explicit, keyed on the dependency files so any
+      # dependency change invalidates automatically; restore-keys fall
+      # back to the newest partial match). No signing material is ever
+      # cached: the keystore step runs after all cache restores and its
+      # files live in the workspace, outside every cached path. ----
+      - name: Cache Pub packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.pub-cache
+            !~/.pub-cache/credentials.json
+          key: pub-${{ runner.os }}-${{ hashFiles('pubspec.lock') }}
+          restore-keys: |
+            pub-${{ runner.os }}-
+
+      - name: Cache Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle.properties', 'pubspec.lock') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Cache Android SDK components (NDK/CMake)
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/ndk/${{ env.NDK_VERSION }}
+            /usr/local/lib/android/sdk/cmake
+          key: android-sdk-${{ runner.os }}-ndk-${{ env.NDK_VERSION }}-${{ hashFiles('android/app/build.gradle.kts') }}
+          restore-keys: |
+            android-sdk-${{ runner.os }}-ndk-${{ env.NDK_VERSION }}-
+
+      - name: Cache Go modules and build cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('core/go.sum', 'core/go.mod') }}
+          restore-keys: |
+            go-${{ runner.os }}-
+
+      - name: Cache Rust cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            plugins/code_forge/rust/target
+          key: cargo-${{ runner.os }}-aarch64-android-${{ hashFiles('plugins/code_forge/rust/Cargo.lock', 'plugins/code_forge/rust/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-aarch64-android-
+
       - name: Setup Rust (Android arm64)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-
-      - name: Setup Keystore
-        env:
-          KEYSTORE: ${{ secrets.KEYSTORE }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -z "$KEYSTORE" ]; then
-            echo "::error::KEYSTORE secret is not set"
-            exit 1
-          fi
-          echo "$KEYSTORE" | base64 --decode > android/app/keystore.jks
-          echo "keyAlias=$KEY_ALIAS" >> android/local.properties
-          echo "storePassword=$STORE_PASSWORD" >> android/local.properties
-          echo "keyPassword=$KEY_PASSWORD" >> android/local.properties
 
       - name: Setup Java
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '21'
-          cache: 'gradle'
+          # Gradle caching is the explicit actions/cache step above.
 
       - name: Setup Maven Mirror
         shell: bash
@@ -78,15 +120,20 @@ jobs:
       - name: Setup Android NDK
         shell: bash
         run: |
-          NDK_VERSION="28.2.13676358"
-          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" >/dev/null 2>&1 || true
+          if [ -d "${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" ]; then
+            echo "NDK ${NDK_VERSION} restored from cache"
+          else
+            yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" >/dev/null 2>&1 || true
+          fi
           echo "ANDROID_NDK=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Setup Golang
         uses: actions/setup-go@v6
         with:
           go-version: '1.25.x'
-          cache-dependency-path: core/go.sum
+          # Go caching is the explicit actions/cache step above
+          # (~/go/pkg/mod + ~/.cache/go-build, keyed on core/go.sum).
+          cache: false
 
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
@@ -99,6 +146,24 @@ jobs:
       - name: Clear Pub Cache Credentials
         shell: bash
         run: rm -f ~/.pub-cache/credentials.json 2>/dev/null || true
+
+      # Signing material is materialised only now, after every cache
+      # restore, and lives in the workspace (never in a cached path).
+      - name: Setup Keystore
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "::error::KEYSTORE secret is not set"
+            exit 1
+          fi
+          echo "$KEYSTORE" | base64 --decode > android/app/keystore.jks
+          echo "keyAlias=$KEY_ALIAS" >> android/local.properties
+          echo "storePassword=$STORE_PASSWORD" >> android/local.properties
+          echo "keyPassword=$KEY_PASSWORD" >> android/local.properties
 
       - name: Build release arm64 APK
         shell: bash
@@ -121,6 +186,13 @@ jobs:
           sha256sum "$NAME" > sha256sums.txt
           ls -lh
           echo "APK_NAME=$NAME" >> "$GITHUB_ENV"
+          # The APK must not bundle a Mihomo core (downloaded/imported
+          # in-app on first use); fail the build if one sneaks back in.
+          if unzip -l "$NAME" | grep -E 'rootproxy/mihomo'; then
+            echo "::error::APK bundles a Mihomo core asset, it must not"
+            exit 1
+          fi
+          echo "OK: no bundled Mihomo core in APK"
           # 16KB page-size alignment report for bundled native libs
           cd ..
           mkdir -p /tmp/apkcheck && cd /tmp/apkcheck
@@ -147,7 +219,8 @@ jobs:
             Bettbox TProxy ${{ github.ref_name }}（基于 appshubcc/Bettbox 修改，GPL-3.0）
 
             - Android arm64 release APK，包名 `io.github.hhhmb763collab.bettboxtproxy`，与官方 Bettbox 可共存安装，数据不互通，需重新导入配置。
+            - **APK 不含 Mihomo 核心**：首次使用透明代理时，App 内弹窗选择「下载核心」（最新版 arm64）或「导入本地文件」（本地 Mihomo arm64 二进制/.gz），安装到 `/data/adb/bettbox/mihomo`；不会静默自动下载，自动更新仅在已有核心时生效。
             - Root 透明代理：TCP→9797 REDIRECT，UDP→9898 TPROXY，DNS 劫持 1053；守护进程 root 独立运行，划掉后台不停止。
-            - 设置内可开开机自启动（/data/adb/service.d/bettbox.sh）与 Mihomo 内核更新/自动更新。
+            - 设置内可开开机自启动（/data/adb/service.d/bettbox.sh）与 Mihomo 内核管理/更新/导入/删除。
             - 首次启动请在 KernelSU/Magisk 给本 App 授权 root，并关闭系统「私人 DNS」。
             - clash:// 深链两个 App 会同时响应，属正常现象。

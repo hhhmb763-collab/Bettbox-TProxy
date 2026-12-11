@@ -6,6 +6,7 @@ import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/plugins/service.dart';
 import 'package:bett_box/providers/providers.dart';
 import 'package:bett_box/state.dart';
+import 'package:bett_box/views/root_proxy_core.dart';
 import 'package:bett_box/views/root_proxy_logs.dart';
 import 'package:bett_box/widgets/widgets.dart';
 import 'package:material_ui/material_ui.dart';
@@ -726,6 +727,8 @@ class _RootProxySectionState extends State<RootProxySection> {
   bool _kernelAutoUpdate = false;
   bool _busy = false;
   String _kernelVersion = '';
+  bool _kernelInstalled = false;
+  String _kernelSource = '';
   String _latestVersion = '';
   String _daemonStatus = '';
 
@@ -737,21 +740,32 @@ class _RootProxySectionState extends State<RootProxySection> {
   @override
   void initState() {
     super.initState();
-    _load();
+    _load().then((_) async {
+      // First entry with no core installed: offer download/import once
+      // per session (the APK does not bundle a core).
+      if (!mounted || _kernelInstalled) return;
+      final installed = await ensureRootProxyCore(
+        mixedPort: _mixedPort,
+        promptOnce: true,
+      );
+      if (installed && mounted) await _load();
+    });
   }
 
   Future<void> _load() async {
     final enabled = await RootProxy.enabled;
     final autostart = await RootProxy.getAutostart();
     final autoUpdate = await RootProxy.kernelAutoUpdate;
-    final version = await RootProxy.kernelCurrentVersion();
+    final kernel = await RootProxy.kernelStatus();
     final status = await RootProxy.status();
     if (!mounted) return;
     setState(() {
       _enabled = enabled;
       _autostart = autostart;
       _kernelAutoUpdate = autoUpdate;
-      _kernelVersion = version;
+      _kernelInstalled = kernel.installed;
+      _kernelVersion = kernel.version;
+      _kernelSource = kernel.source;
       _daemonStatus = status;
     });
   }
@@ -863,16 +877,27 @@ class _RootProxySectionState extends State<RootProxySection> {
           ),
         ),
         ListItem(
-          title: Text(t('内核更新', 'Kernel update')),
+          title: Text(t('内核管理/更新', 'Kernel management / update')),
           subtitle: ValueListenableBuilder<RootProxyProgress?>(
             valueListenable: RootProxy.progress,
             builder: (_, progress, _) {
-              final base = t(
-                '当前 Mihomo：${_kernelVersion.isEmpty ? '未知' : _kernelVersion}'
-                    '${_latestVersion.isEmpty ? '' : '，最新：$_latestVersion'}',
-                'Current Mihomo: ${_kernelVersion.isEmpty ? 'unknown' : _kernelVersion}'
-                    '${_latestVersion.isEmpty ? '' : ', latest: $_latestVersion'}',
-              );
+              final sourceLabel = switch (_kernelSource) {
+                'download' => t('下载', 'downloaded'),
+                'import' => t('本地导入', 'local import'),
+                _ => t('未知来源', 'unknown source'),
+              };
+              final base = !_kernelInstalled
+                  ? t(
+                      '未安装核心（APK 不内置）。点「安装」下载最新版 arm64 核心，或用下方「导入本地二进制」。',
+                      'No core installed (not bundled in the APK). Tap Install to '
+                          'download the latest arm64 core, or import a local binary below.',
+                    )
+                  : t(
+                      '已安装 Mihomo：${_kernelVersion.isEmpty ? '未知版本' : _kernelVersion}（来源：$sourceLabel）'
+                          '${_latestVersion.isEmpty ? '' : '，最新：$_latestVersion'}',
+                      'Installed Mihomo: ${_kernelVersion.isEmpty ? 'unknown version' : _kernelVersion} (source: $sourceLabel)'
+                          '${_latestVersion.isEmpty ? '' : ', latest: $_latestVersion'}',
+                    );
               if (progress == null || !progress.isActive) {
                 return Text(base);
               }
@@ -884,6 +909,10 @@ class _RootProxySectionState extends State<RootProxySection> {
             onPressed: _busy
                 ? null
                 : () => _run(() async {
+                    if (!_kernelInstalled) {
+                      await ensureRootProxyCore(mixedPort: _mixedPort);
+                      return;
+                    }
                     final check = await RootProxy.kernelCheckUpdate(_mixedPort);
                     if (!check.ok) {
                       await _show(check.message);
@@ -921,15 +950,15 @@ class _RootProxySectionState extends State<RootProxySection> {
                       if (retry != true) break;
                     }
                   }),
-            child: Text(t('检查更新', 'Check')),
+            child: Text(_kernelInstalled ? t('检查更新', 'Check') : t('安装', 'Install')),
           ),
         ),
         ListItem.switchItem(
           title: Text(t('内核自动更新', 'Kernel auto-update')),
           subtitle: Text(
             t(
-              'App 启动时每天至多检查一次，有新版自动下载安装，失败自动回滚',
-              'Check on app start, at most daily; auto-install with rollback',
+              '仅已安装核心时生效：App 启动时每天至多检查一次，有新版自动下载安装，失败自动回滚。首次下载必须手动确认，不会自动下载。',
+              'Only when a core is already installed: check on app start, at most daily; auto-install with rollback. The first download always needs manual confirmation.',
             ),
           ),
           delegate: SwitchDelegate(
@@ -940,6 +969,51 @@ class _RootProxySectionState extends State<RootProxySection> {
             }),
           ),
         ),
+        ListItem(
+          title: Text(t('导入本地二进制', 'Import local binary')),
+          subtitle: Text(
+            t(
+              '选择本地 Mihomo arm64 二进制或 .gz 导入；校验 ELF arm64、-v 版本与当前配置 -t，通过后备份旧核心并安装，守护运行中会自动重启生效',
+              'Pick a local Mihomo arm64 binary or .gz; validates ELF arm64, -v and '
+                  'config -t, backs up the old core, restarts a running daemon',
+            ),
+          ),
+          onTap: _busy ? null : () => _run(() => importRootProxyCore()),
+        ),
+        if (_kernelInstalled)
+          ListItem(
+            title: Text(t('删除核心', 'Delete core')),
+            subtitle: Text(
+              t(
+                '停止守护进程、清除规则、移除开机自启，并删除 /data/adb/bettbox/mihomo（配置与日志保留）',
+                'Stop the daemon, clear rules, remove boot autostart and delete '
+                    '/data/adb/bettbox/mihomo (config and logs are kept)',
+              ),
+            ),
+            onTap: _busy
+                ? null
+                : () => _run(() async {
+                    final confirmed = await globalState.showMessage(
+                      title: t('删除核心？', 'Delete core?'),
+                      message: TextSpan(
+                        text: t(
+                          '将停止透明代理守护进程、清除 iptables 规则、移除 service.d 开机自启，并删除已安装的 Mihomo 核心。之后需重新下载或导入才能启动。确定继续？',
+                          'This stops the transparent-proxy daemon, clears iptables '
+                              'rules, removes the service.d boot script and deletes the '
+                              'installed Mihomo core. You will need to download or import '
+                              'it again before starting. Continue?',
+                        ),
+                      ),
+                    );
+                    if (confirmed != true) return;
+                    if (globalState.isStart || globalState.rootProxyRunning) {
+                      await globalState.handleStop();
+                    }
+                    final res = await RootProxy.kernelDelete();
+                    globalState.rootProxyRunning = false;
+                    await _show(res.message);
+                  }),
+          ),
         ListItem(
           title: Text(t('Root 环境检测', 'Root environment check')),
           subtitle: Text(

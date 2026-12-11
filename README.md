@@ -25,13 +25,18 @@
 
 设置里打开「开机自启动 (service.d)」会安装 `/data/adb/service.d/bettbox.sh`（KernelSU/Magisk late_start），重启后自动拉起守护进程与规则，不依赖 App 解锁。关闭开关即删除脚本。
 
-## 内核更新
+## 内核安装/更新（APK 不含核心）
 
-设置「内核更新」显示当前/最新 Mihomo 版本，可手动检查更新，也可开自动更新（App 启动时每天至多一次）。更新源 MetaCubeX/mihomo Releases 的 `mihomo-android-arm64-v8` 资产；下载优先走本机 mixed-port 代理，校验（`-v` + 当前配置 `-t`）通过才替换，旧版备份，失败自动回滚；守护进程运行中会短暂重启。
+**APK 不内置 Mihomo 核心**（因此包体少了约 21MB 的核心资产），首次使用透明代理前需在 App 内手动安装核心，安装到 `/data/adb/bettbox/mihomo`：
+
+- **下载核心**：首次进入透明代理设置或点击启动且核心缺失时会弹窗选择；从 MetaCubeX/mihomo Releases 下载最新版 `mihomo-android-arm64-v8` 资产，带下载进度。禁止静默自动下载：自动更新开关仅在已有核心时才自动更新，首次下载必须手动确认。
+- **导入本地文件**：设置「内核管理/更新 → 导入本地二进制」用系统文件选择器导入本地 Mihomo arm64 二进制或 `.gz`；校验 ELF arm64（e_machine=183）、`-v` 版本与当前配置 `-t`（无配置时跳过并注明），通过后备份旧核心再安装，守护运行中自动重启生效，失败不破坏现有核心。
+
+设置页显示核心状态（未安装 / 已安装版本 / 来源：下载或本地导入），可删除核心（先停守护清规则并移除开机自启）。后续更新同下载路径：优先走本机 mixed-port 代理，校验通过才替换，旧版备份，失败自动回滚；守护进程运行中会短暂重启。开机自启时核心缺失会把原因写进 startup.log 且不写 iptables 规则，不会断网。
 
 ## 使用前须知
 
-1. 首次启动在 KernelSU/Magisk 给本 App 授权 root。
+1. 首次启动在 KernelSU/Magisk 给本 App 授权 root，并按弹窗下载核心或导入本地 arm64 二进制（APK 不含核心）。
 2. 关闭系统「私人 DNS」。
 3. 配置里保留 `redir-port: 9797`、`tproxy-port: 9898`（导出守护配置时会强制这两个端口）。
 4. 卸载 App 不会删除 `/data/adb/bettbox` 与 service.d 脚本；先在设置里用「完全清理」，或手动删除。

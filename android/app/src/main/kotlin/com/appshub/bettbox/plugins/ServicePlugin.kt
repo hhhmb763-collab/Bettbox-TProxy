@@ -258,6 +258,23 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     "message" to if (latest.ok) "" else latest.message,
                 )
             }
+            "kernelStatus" -> rootProxyAsync(result) {
+                val (installed, version, source) = RootProxyManager.kernelStatus()
+                mapOf("installed" to installed, "version" to version, "source" to source)
+            }
+            "kernelImport" -> rootProxyAsync(result) {
+                val r = RootProxyManager.importKernel(call.argument<String>("path") ?: "")
+                mapOf(
+                    "ok" to r.ok,
+                    "message" to r.message,
+                    "code" to r.code,
+                    "version" to RootProxyManager.currentKernelVersion(),
+                )
+            }
+            "kernelDelete" -> rootProxyAsync(result) {
+                val r = RootProxyManager.deleteKernel()
+                mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
+            }
             "kernelUpdate" -> rootProxyAsync(result) {
                 val mixedPort = call.argument<Int>("mixedPort") ?: 7890
                 val r = RootProxyManager.updateKernel(mixedPort)
