@@ -1,5 +1,6 @@
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/providers/providers.dart';
 import 'package:bett_box/state.dart';
 import 'package:bett_box/widgets/widgets.dart';
@@ -265,6 +266,8 @@ class _OutboundStatusChips extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
+    // No VpnService / system proxy in root transparent mode.
+    if (RootProxy.enabledCached) return const SizedBox.shrink();
     final isStart = ref.watch(runTimeProvider.select((value) => value != null));
     final realTunEnable = ref.watch(realTunEnableProvider);
     final (tunEnable, systemProxyEnable) = system.isAndroid

@@ -1,4 +1,5 @@
 import 'package:bett_box/common/common.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/providers/config.dart';
 import 'package:bett_box/state.dart';
@@ -643,7 +644,8 @@ class ApplicationSettingView extends ConsumerWidget {
       appSettingProvider.select((state) => state.autoCheckUpdate),
     );
     List<Widget> items = [
-      AutoLaunchItem(),
+      // VPN boot launch does not apply; transparent mode uses service.d.
+      if (!RootProxy.enabledCached) AutoLaunchItem(),
       if (system.isDesktop) ...[SilentLaunchItem()],
       AutoRunItem(),
       if (system.isAndroid) ...[HiddenItem()],
@@ -654,7 +656,8 @@ class ApplicationSettingView extends ConsumerWidget {
       if (system.isDesktop) const SidebarFlyoutItem(),
       if (system.isAndroid) const NavBarHapticFeedbackItem(),
       if (system.isMacOS) const KeepDockIconItem(),
-      UsageItem(),
+      // Traffic stats only count the embedded core, not the daemon.
+      if (!RootProxy.enabledCached) UsageItem(),
       AutoCheckUpdateItem(),
       if (autoCheckUpdate && appUpdater.isSupported)
         const AutoDownloadUpdateItem(),

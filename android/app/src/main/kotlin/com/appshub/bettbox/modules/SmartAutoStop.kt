@@ -4,6 +4,7 @@ import android.util.Log
 import com.appshub.bettbox.ColdStart
 import com.appshub.bettbox.GlobalState
 import com.appshub.bettbox.plugins.VpnPlugin
+import com.appshub.bettbox.rootproxy.RootProxyManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -28,6 +29,9 @@ object SmartAutoStop {
     }
 
     private fun evaluate(defaultChanged: Boolean) {
+        // Root transparent mode: the daemon is not a VPN and must never
+        // be smart-stopped/resumed by network changes.
+        if (RootProxyManager.isTransparentModeEnabled()) return
         val snapshot = ColdStart.snapshot()
         val networks = if (snapshot?.smartAutoStop == true) snapshot.smartAutoStopNetworks else ""
         val isSmartStopped = GlobalState.isSmartStopped

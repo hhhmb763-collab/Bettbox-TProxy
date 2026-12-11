@@ -361,6 +361,9 @@ class GlobalState {
       animationEnabled.value = true;
     }
     if (!backgroundMode.value) {
+      // Cold start: still reconcile daemon state (boot autostart may
+      // already be running while the UI thinks everything is stopped).
+      syncVpnState();
       return;
     }
     backgroundMode.value = false;
@@ -500,11 +503,33 @@ class GlobalState {
   /// rewritten under /data/adb/bettbox.
   Future<String> buildRootProxyConfigYaml() async {
     final patch = config.patchClashConfig;
+    const fixedPorts = {
+      RootProxy.redirPort,
+      RootProxy.tproxyPort,
+      RootProxy.dnsPort,
+      RootProxy.controllerPort,
+    };
     final daemonPatch = patch
         .copyWith(
           redirPort: RootProxy.redirPort,
           tproxyPort: RootProxy.tproxyPort,
-          mixedPort: patch.mixedPort > 0 ? patch.mixedPort : 7890,
+          // HTTP/SOCKS listeners and tunnel forwards are not protected by
+          // the INPUT chain; the daemon binds dual-stack, so keep them off
+          // in transparent mode (mixed-port stays for local downloads).
+          port: 0,
+          socksPort: 0,
+          tunnels: const [],
+          mixedPort:
+              patch.mixedPort > 0 && !fixedPorts.contains(patch.mixedPort)
+              ? patch.mixedPort
+              : 7890,
+          // Kernel update downloads via 127.0.0.1:mixed without
+          // credentials; loopback must stay exempt from authentication.
+          skipAuthPrefixes: {
+            ...patch.skipAuthPrefixes,
+            '127.0.0.1/8',
+            '::1/128',
+          }.toList(),
           allowLan: true,
           externalController: ExternalControllerStatus.open,
           externalControllerPort: RootProxy.controllerPort,
@@ -543,6 +568,26 @@ class GlobalState {
     out = setTop('secret', "'$secret'");
     out = setTop('external-ui', "''");
     out = setTop('routing-mark', '${RootProxy.routingMark}');
+    out = setTop('port', '0');
+    out = setTop('socks-port', '0');
+    // DNS hijack redirects port 53 to dnsPort; the daemon DNS must be
+    // enabled and listening there regardless of profile/override state.
+    out = _forceBlockField(out, 'dns', 'enable', 'true');
+    out = _forceBlockField(
+      out,
+      'dns',
+      'listen',
+      '0.0.0.0:${RootProxy.dnsPort}',
+    );
+    // Fake-IP ranges overlapping the script's private bypass CIDRs would
+    // send fake IPs direct; fall back to the defaults.
+    out = _sanitizeFakeIpRange(out);
+    // The daemon runs as root; never let a profile NTP block write the
+    // system clock.
+    out = out.replaceAll(
+      RegExp(r'^(\s+write-to-system:)\s*\S+', multiLine: true),
+      r'$1 false',
+    );
     // tun must stay off in the daemon even if the profile enables it.
     out = out.replaceFirstMapped(
       RegExp(r'^tun:\s*\n(\s+enable:)\s*\S+', multiLine: true),
@@ -551,19 +596,26 @@ class GlobalState {
     if (!RegExp(r'^tun:', multiLine: true).hasMatch(out)) {
       out = 'tun:\n  enable: false\n$out';
     }
-    // Drop a listeners block that would collide with our fixed ports.
+    // Drop profile listeners entirely: extra inbounds would bind
+    // dual-stack outside the INPUT chain's protection.
     final listeners = RegExp(
       r'^listeners:\n(?:[ \t]+.*\n?)*',
       multiLine: true,
     ).firstMatch(out);
-    if (listeners != null &&
-        RegExp(r'port:\s*(9797|9898|1053|9090)\b')
-            .hasMatch(listeners.group(0)!)) {
+    if (listeners != null) {
       out = out.replaceRange(listeners.start, listeners.end, '');
       commonPrint.warn(
-        'Removed conflicting listeners block from daemon config',
+        'Removed listeners block from daemon config (transparent mode)',
         module: 'RootProxy',
       );
+    }
+    // Same for tunnel port-forwards from the profile itself.
+    final tunnels = RegExp(
+      r'^tunnels:\n(?:[ \t]+.*\n?)*',
+      multiLine: true,
+    ).firstMatch(out);
+    if (tunnels != null) {
+      out = out.replaceRange(tunnels.start, tunnels.end, '');
     }
     // Persist node selection in the daemon home (cache.db).
     if (RegExp(r'^\s+store-selected:', multiLine: true).hasMatch(out)) {
@@ -578,6 +630,23 @@ class GlobalState {
       );
     } else {
       out = 'profile:\n  store-selected: true\n$out';
+    }
+    // Disable-QUIC is an embedded-core tunnel patch upstream; reproduce
+    // the "block all" variant as a prepended rule for the daemon. The
+    // bypass-direct variant has no rule equivalent and is left as-is.
+    final vpnProps = config.vpnProps;
+    if (vpnProps.disableQuic && !vpnProps.disableQuicBypassDirect) {
+      const quicRule = 'AND,((NETWORK,UDP),(DST-PORT,443)),REJECT';
+      if (!out.contains(quicRule)) {
+        if (RegExp(r'^rules:\s*$', multiLine: true).hasMatch(out)) {
+          out = out.replaceFirst(
+            RegExp(r'^rules:\s*$', multiLine: true),
+            'rules:\n  - $quicRule',
+          );
+        } else {
+          out = '${out}rules:\n  - $quicRule\n  - MATCH,DIRECT\n';
+        }
+      }
     }
     // Sniffer helps domain rules when apps bypass DNS hijack (DoH).
     if (!RegExp(r'^sniffer:', multiLine: true).hasMatch(out)) {
@@ -596,10 +665,128 @@ class GlobalState {
     return out;
   }
 
+
+  /// Set `field: value` inside a top-level YAML block, creating the
+  /// block/field when absent.
+  String _forceBlockField(
+    String yaml,
+    String block,
+    String field,
+    String value,
+  ) {
+    final blockRe = RegExp(
+      '^${RegExp.escape(block)}:\\s*$',
+      multiLine: true,
+    );
+    final blockMatch = blockRe.firstMatch(yaml);
+    if (blockMatch == null) {
+      return '$block:\n  $field: $value\n$yaml';
+    }
+    final rest = yaml.substring(blockMatch.end);
+    final fieldRe = RegExp(
+      '^(\\s+)${RegExp.escape(field)}:.*$',
+      multiLine: true,
+    );
+    final nextBlock = RegExp(r'^\S', multiLine: true).firstMatch(rest);
+    final blockBody = nextBlock == null
+        ? rest
+        : rest.substring(0, nextBlock.start);
+    if (fieldRe.hasMatch(blockBody)) {
+      final replaced = blockBody.replaceFirstMapped(
+        fieldRe,
+        (m) => '${m.group(1)}$field: $value',
+      );
+      return yaml.substring(0, blockMatch.end) +
+          replaced +
+          (nextBlock == null ? '' : rest.substring(nextBlock.start));
+    }
+    return '${yaml.substring(0, blockMatch.end)}\n  $field: $value'
+        '${yaml.substring(blockMatch.end)}';
+  }
+
+  String _sanitizeFakeIpRange(String yaml) {
+    var out = yaml;
+    final range = RegExp(
+      r'^(\s+fake-ip-range:)\s*(\S+)',
+      multiLine: true,
+    ).firstMatch(out);
+    if (range != null) {
+      final value = range.group(2)!;
+      const privatePrefixes = [
+        '10.',
+        '172.16.',
+        '172.17.',
+        '172.18.',
+        '172.19.',
+        '172.20.',
+        '172.21.',
+        '172.22.',
+        '172.23.',
+        '172.24.',
+        '172.25.',
+        '172.26.',
+        '172.27.',
+        '172.28.',
+        '172.29.',
+        '172.30.',
+        '172.31.',
+        '192.168.',
+        '127.',
+        '169.254.',
+      ];
+      if (privatePrefixes.any(value.startsWith)) {
+        out = out.replaceFirst(
+          range.group(0)!,
+          '${range.group(1)} 198.18.0.1/15',
+        );
+        commonPrint.warn(
+          'fake-ip-range $value overlaps private bypass CIDRs; '
+          'reset to 198.18.0.1/15 for daemon',
+          module: 'RootProxy',
+        );
+      }
+    }
+    final range6 = RegExp(
+      r'^(\s+fake-ip-range6:)\s*(\S+)',
+      multiLine: true,
+    ).firstMatch(out);
+    if (range6 != null) {
+      final value = range6.group(2)!.toLowerCase();
+      if (value.startsWith('fc') ||
+          value.startsWith('fd') ||
+          value.startsWith('fe8') ||
+          value.startsWith('fe9') ||
+          value.startsWith('fea') ||
+          value.startsWith('feb')) {
+        out = out.replaceFirst(
+          range6.group(0)!,
+          '${range6.group(1)} 2001:2::1/48',
+        );
+      }
+    }
+    return out;
+  }
+
+  String _rootProxySyncHash(
+    String yaml,
+    ({List<String> bypass, List<String> only}) lists,
+  ) {
+    final patch = config.patchClashConfig;
+    return [
+      yaml.hashCode,
+      lists.bypass.join(','),
+      lists.only.join(','),
+      patch.ipv6,
+      patch.mixedPort,
+      config.vpnProps.accessControl.enable,
+      config.vpnProps.accessControl.mode.name,
+    ].join('|');
+  }
+
   Future<({bool ok, String message})> startRootProxy() async {
     final lists = rootProxyAccessLists();
     final yaml = await buildRootProxyConfigYaml();
-    _lastRootProxyConfigHash = yaml.hashCode.toString();
+    _lastRootProxyConfigHash = _rootProxySyncHash(yaml, lists);
     final res = await RootProxy.start(
       configYaml: yaml,
       mixedPort: config.patchClashConfig.mixedPort > 0
@@ -607,6 +794,10 @@ class GlobalState {
           : 7890,
       bypassPackages: lists.bypass,
       onlyPackages: lists.only,
+      onlyMode:
+          config.vpnProps.accessControl.enable &&
+          config.vpnProps.accessControl.mode ==
+              AccessControlMode.acceptSelected,
       enableIpv6: config.patchClashConfig.ipv6,
       homeDir: await appPath.homeDirPath,
     );
@@ -616,15 +807,21 @@ class GlobalState {
 
   /// After profile/subscription/config changes, push the new config to a
   /// running daemon and hot-reload it. No-op when not in transparent mode.
-  Future<void> syncRootProxyConfigIfRunning() async {
-    if (!system.isAndroid || !rootProxyRunning) return;
+  Future<void> syncRootProxyConfigIfRunning({bool force = false}) async {
+    if (!system.isAndroid) return;
     if (!await RootProxy.enabled) return;
     try {
+      // Trust the daemon, not the in-memory flag: after boot autostart
+      // or a recents-swipe the flag is false while the daemon runs.
+      final running = await RootProxy.isRunning;
+      rootProxyRunning = running;
+      // Also sync when stopped but autostart is on, so the next boot
+      // does not come up with a stale config/access list.
+      if (!running && !await RootProxy.autostart) return;
       final yaml = await buildRootProxyConfigYaml();
-      final hash = yaml.hashCode.toString();
-      if (hash == _lastRootProxyConfigHash) return;
-      _lastRootProxyConfigHash = hash;
       final lists = rootProxyAccessLists();
+      final hash = _rootProxySyncHash(yaml, lists);
+      if (!force && hash == _lastRootProxyConfigHash) return;
       final res = await RootProxy.reload(
         configYaml: yaml,
         mixedPort: config.patchClashConfig.mixedPort > 0
@@ -632,9 +829,17 @@ class GlobalState {
             : 7890,
         bypassPackages: lists.bypass,
         onlyPackages: lists.only,
+        onlyMode:
+            config.vpnProps.accessControl.enable &&
+            config.vpnProps.accessControl.mode ==
+                AccessControlMode.acceptSelected,
         enableIpv6: config.patchClashConfig.ipv6,
         homeDir: await appPath.homeDirPath,
       );
+      if (res.ok) {
+        // Record only on success so a failed sync retries next change.
+        _lastRootProxyConfigHash = hash;
+      }
       commonPrint.log(
         'Root proxy config sync: ${res.message}',
         module: 'RootProxy',

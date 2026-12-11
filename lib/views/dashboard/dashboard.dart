@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:bett_box/common/common.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/models/models.dart';
 import 'package:bett_box/pages/toolbox/common.dart';
@@ -63,11 +64,21 @@ class _DashboardViewState extends ConsumerState<DashboardView> {
 
   List<DashboardWidget> _addableWidgets(List<DashboardWidget> current) {
     final families = {for (final item in current) item.family};
+    // VPN button / online panel / FCM status have no meaning in root
+    // transparent mode (no VpnService, controller is loopback+secret,
+    // connections live in the daemon).
+    const hiddenInTransparent = {
+      DashboardWidget.vpnButton,
+      DashboardWidget.onlinePanel,
+      DashboardWidget.fcmStatus,
+    };
     return [
       for (final item in DashboardWidget.values)
         if (item == item.family &&
             !families.contains(item) &&
-            item.platforms.contains(SupportPlatform.currentPlatform))
+            item.platforms.contains(SupportPlatform.currentPlatform) &&
+            !(RootProxy.enabledCached &&
+                hiddenInTransparent.contains(item)))
           item,
     ];
   }

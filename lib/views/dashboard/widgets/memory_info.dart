@@ -4,6 +4,7 @@ import 'package:bett_box/clash/clash.dart';
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/models/common.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/state.dart';
 import 'package:bett_box/widgets/widgets.dart';
 import 'package:material_ui/material_ui.dart';
@@ -71,7 +72,9 @@ class _MemoryInfoState extends State<MemoryInfo> {
     _isUpdating = true;
 
     try {
-      final memoryValue = await clashCore.getMemory();
+      final memoryValue = RootProxy.enabledCached
+          ? (await RootProxy.memoryUsage() ?? 0)
+          : await clashCore.getMemory();
       // Update only if valid (non-zero)
       if (memoryValue > 0) {
         final adjustedValue = memoryValue;

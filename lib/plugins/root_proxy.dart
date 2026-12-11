@@ -34,11 +34,22 @@ class RootProxy {
   static Future<SharedPreferences> get _prefs =>
       SharedPreferences.getInstance();
 
-  static Future<bool> get enabled async =>
-      supported && ((await _prefs).getBool(_enabledKey) ?? false);
+  /// Synchronous cache of [enabled] for UI gating (hide VPN-only
+  /// settings in transparent mode). Refreshed on every async read/write;
+  /// false until first read, which happens during app init state sync.
+  static bool enabledCached = false;
 
-  static Future<void> setEnabled(bool value) async =>
-      (await _prefs).setBool(_enabledKey, value);
+  static Future<bool> get enabled async {
+    final value =
+        supported && ((await _prefs).getBool(_enabledKey) ?? false);
+    enabledCached = value;
+    return value;
+  }
+
+  static Future<void> setEnabled(bool value) async {
+    enabledCached = value;
+    await (await _prefs).setBool(_enabledKey, value);
+  }
 
   static Future<bool> get autostart async =>
       (await _prefs).getBool(_autostartKey) ?? false;
@@ -81,6 +92,7 @@ class RootProxy {
     required int mixedPort,
     required List<String> bypassPackages,
     required List<String> onlyPackages,
+    bool onlyMode = false,
     required bool enableIpv6,
     required String homeDir,
   }) async {
@@ -89,6 +101,7 @@ class RootProxy {
       'mixedPort': mixedPort,
       'bypassPackages': bypassPackages,
       'onlyPackages': onlyPackages,
+      'onlyMode': onlyMode,
       'enableIpv6': enableIpv6,
       'homeDir': homeDir,
     });
@@ -100,6 +113,7 @@ class RootProxy {
     required int mixedPort,
     required List<String> bypassPackages,
     required List<String> onlyPackages,
+    bool onlyMode = false,
     required bool enableIpv6,
     required String homeDir,
   }) async {
@@ -108,6 +122,7 @@ class RootProxy {
       'mixedPort': mixedPort,
       'bypassPackages': bypassPackages,
       'onlyPackages': onlyPackages,
+      'onlyMode': onlyMode,
       'enableIpv6': enableIpv6,
       'homeDir': homeDir,
       'secret': await secret,
@@ -145,6 +160,7 @@ class RootProxy {
     required int mixedPort,
     required List<String> bypassPackages,
     required List<String> onlyPackages,
+    bool onlyMode = false,
     required bool enableIpv6,
     required String homeDir,
   }) async {
@@ -154,6 +170,7 @@ class RootProxy {
       'mixedPort': mixedPort,
       'bypassPackages': bypassPackages,
       'onlyPackages': onlyPackages,
+      'onlyMode': onlyMode,
       'enableIpv6': enableIpv6,
       'homeDir': homeDir,
     });
@@ -323,8 +340,10 @@ class RootProxy {
     return res.statusCode >= 200 && res.statusCode < 300;
   }
 
-  /// One traffic sample from the daemon: (up, down) bytes/sec.
-  static Future<({int up, int down})?> trafficSample() async {
+  /// One traffic sample from the daemon: (up, down) bytes/sec plus
+  /// cumulative totals since daemon start.
+  static Future<({int up, int down, int upTotal, int downTotal})?>
+  trafficSample() async {
     final res = await _controller('GET', '/traffic');
     if (res == null || res.statusCode != 200) return null;
     final line = await res
@@ -337,6 +356,40 @@ class RootProxy {
     return (
       up: (map['up'] as num?)?.toInt() ?? 0,
       down: (map['down'] as num?)?.toInt() ?? 0,
+      upTotal: (map['upTotal'] as num?)?.toInt() ?? 0,
+      downTotal: (map['downTotal'] as num?)?.toInt() ?? 0,
     );
+  }
+
+  /// Active connection count from the daemon controller.
+  static Future<int?> connectionsCount() async {
+    final res = await _controller('GET', '/connections');
+    if (res == null || res.statusCode != 200) return null;
+    final body = await res.transform(utf8.decoder).join();
+    final map = json.decode(body) as Map<String, dynamic>;
+    final list = map['connections'] as List?;
+    return list?.length ?? 0;
+  }
+
+  /// Daemon memory usage in bytes from the controller.
+  static Future<int?> memoryUsage() async {
+    final res = await _controller('GET', '/memory');
+    if (res == null || res.statusCode != 200) return null;
+    final line = await res
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .first
+        .timeout(const Duration(seconds: 3), onTimeout: () => '');
+    if (line.isEmpty) return null;
+    final map = json.decode(line) as Map<String, dynamic>;
+    return (map['inuse'] as num?)?.toInt();
+  }
+
+  /// Close all daemon connections (node-switch disconnect option).
+  static Future<bool> closeAllConnections() async {
+    final res = await _controller('DELETE', '/connections');
+    if (res == null) return false;
+    await res.drain<void>();
+    return res.statusCode >= 200 && res.statusCode < 300;
   }
 }

@@ -133,7 +133,7 @@ object RootProxyManager {
             // config paths are rewritten to match), node-selection cache.
             sb.appendLine("chmod 700 $BASE")
             sb.appendLine("mkdir -p $BASE/home")
-            sb.appendLine("cp $homeDir/*.dat $homeDir/*.mmdb $BASE/ 2>/dev/null || true")
+            sb.appendLine("cp $homeDir/*.dat $homeDir/*.mmdb $homeDir/*.metadb $homeDir/*.7z $BASE/ 2>/dev/null || true")
             sb.appendLine("rm -rf $BASE/home/profiles")
             sb.appendLine("cp -a $homeDir/profiles $BASE/home/ 2>/dev/null || true")
             sb.appendLine("cp $homeDir/cache.db $BASE/cache.db 2>/dev/null || true")
@@ -152,8 +152,23 @@ object RootProxyManager {
         appendEvent("app: manual start")
         val install = installFiles(configYaml, proxyConf, homeDir)
         if (!install.ok) return install
-        // Probe root/kernel support first; degrade instead of silently
-        // breaking connectivity.
+        val (probe, warnings) = applyProbeDegrade(proxyConf)
+        val (code, out) = suExec("$BASE/bettbox-proxy.sh start", 90)
+        val warnText = if (warnings.isEmpty()) "" else "\nWARN: " + warnings.joinToString("; ")
+        return if (code == 0 && out.contains("RUNNING")) {
+            Result(true, out + warnText)
+        } else {
+            Result(false, "start failed (code=$code): $out$warnText\nprobe:\n$probe")
+        }
+    }
+
+
+    /**
+     * Probe root/kernel support and append degrade flags to the installed
+     * proxy.conf. Must run on every start/reload: installFiles overwrites
+     * proxy.conf, dropping previously appended degrade lines.
+     */
+    private fun applyProbeDegrade(proxyConf: String): Pair<String, List<String>> {
         val (_, probe) = suExec("$BASE/bettbox-proxy.sh check", 30)
         val warnings = mutableListOf<String>()
         var conf = proxyConf
@@ -172,19 +187,14 @@ object RootProxyManager {
             val confFile = File(stageDir(), "proxy.conf").apply { writeText(conf) }
             suExec("cp ${confFile.absolutePath} $BASE/proxy.conf && chmod 644 $BASE/proxy.conf", 30)
         }
-        val (code, out) = suExec("$BASE/bettbox-proxy.sh start", 90)
-        val warnText = if (warnings.isEmpty()) "" else "\nWARN: " + warnings.joinToString("; ")
-        return if (code == 0 && out.contains("RUNNING")) {
-            Result(true, out + warnText)
-        } else {
-            Result(false, "start failed (code=$code): $out$warnText\nprobe:\n$probe")
-        }
+        return probe to warnings
     }
 
     /** Sync a fresh config and hot-reload the daemon (API, else restart). */
     fun reload(configYaml: String, proxyConf: String, homeDir: String?, secret: String): Result {
         val install = installFiles(configYaml, proxyConf, homeDir)
         if (!install.ok) return install
+        applyProbeDegrade(proxyConf)
         if (!isRunning()) return Result(true, "config synced (daemon not running)")
         return try {
             val conn = URL("http://127.0.0.1:9090/configs?force=true")
@@ -198,7 +208,14 @@ object RootProxyManager {
             conn.outputStream.use { it.write("{\"path\":\"$BASE/config.yaml\"}".toByteArray()) }
             val code = conn.responseCode
             if (code in 200..299) {
-                Result(true, "daemon config hot-reloaded")
+                // proxy.conf may have changed (access lists, IPv6, mixed
+                // port): reapply iptables so rules match the new conf.
+                val (rc, rout) = suExec("$BASE/bettbox-proxy.sh rules", 60)
+                if (rc == 0 && rout.contains("RULES_OK")) {
+                    Result(true, "daemon config hot-reloaded, rules reapplied")
+                } else {
+                    throw Exception("rules reapply failed: $rout")
+                }
             } else {
                 val body = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull()
                 throw Exception("controller HTTP $code $body")

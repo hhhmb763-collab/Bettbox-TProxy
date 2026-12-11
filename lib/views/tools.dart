@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:bett_box/common/common.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/l10n/l10n.dart';
 import 'package:bett_box/models/models.dart';
@@ -664,8 +665,9 @@ class _ToolViewState extends ConsumerState<ToolsView> {
     ]);
 
     items.addAll([
-      _SearchItem(
-        title: appLocalizations.smartAutoStop,
+      if (!RootProxy.enabledCached)
+        _SearchItem(
+            title: appLocalizations.smartAutoStop,
         subtitle: appLocalizations.smartAutoStopDesc,
         category: otherSettingsCategory,
         onTap: (context, _) => _pushPage(
@@ -674,8 +676,9 @@ class _ToolViewState extends ConsumerState<ToolsView> {
           const OtherSettingView(),
         ),
       ),
-      _SearchItem(
-        title: appLocalizations.networkMatch,
+      if (!RootProxy.enabledCached)
+        _SearchItem(
+            title: appLocalizations.networkMatch,
         subtitle: appLocalizations.networkMatchHint,
         category: otherSettingsCategory,
         onTap: (context, _) => _pushPage(
@@ -685,8 +688,9 @@ class _ToolViewState extends ConsumerState<ToolsView> {
         ),
       ),
       if (system.isAndroid)
-        _SearchItem(
-          title: appLocalizations.dozeSuspend,
+        if (!RootProxy.enabledCached)
+          _SearchItem(
+            title: appLocalizations.dozeSuspend,
           subtitle: appLocalizations.dozeSuspendDesc,
           category: otherSettingsCategory,
           onTap: (context, _) => _pushPage(
@@ -696,8 +700,9 @@ class _ToolViewState extends ConsumerState<ToolsView> {
           ),
         ),
       if (system.isAndroid)
-        _SearchItem(
-          title: appLocalizations.quickResponse,
+        if (!RootProxy.enabledCached)
+          _SearchItem(
+            title: appLocalizations.quickResponse,
           subtitle: appLocalizations.quickResponseDesc,
           category: otherSettingsCategory,
           onTap: (context, _) => _pushPage(
@@ -748,8 +753,9 @@ class _ToolViewState extends ConsumerState<ToolsView> {
         ),
       ),
       if (system.isAndroid)
-        _SearchItem(
-          title: appLocalizations.notificationHighPriority,
+        if (!RootProxy.enabledCached)
+          _SearchItem(
+            title: appLocalizations.notificationHighPriority,
           subtitle: appLocalizations.notificationHighPriorityDesc,
           category: otherSettingsCategory,
           onTap: (context, _) => _pushPage(
@@ -759,8 +765,9 @@ class _ToolViewState extends ConsumerState<ToolsView> {
           ),
         ),
       if (system.isAndroid)
-        _SearchItem(
-          title: appLocalizations.networkSpeedNotification,
+        if (!RootProxy.enabledCached)
+          _SearchItem(
+            title: appLocalizations.networkSpeedNotification,
           subtitle: appLocalizations.networkSpeedNotificationDesc,
           category: otherSettingsCategory,
           onTap: (context, _) => _pushPage(

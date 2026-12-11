@@ -76,6 +76,8 @@ class _ResourcesViewState extends ConsumerState<ResourcesView> {
           }
         }),
       );
+      // Push refreshed geodata files to the daemon directory.
+      unawaited(globalState.syncRootProxyConfigIfRunning(force: true));
       if (errors.isNotEmpty) {
         unawaited(
           globalState.showMessage(
@@ -348,6 +350,7 @@ class _GeoDataListItemState extends ConsumerState<GeoDataListItem> {
             ),
           );
           if (message.isNotEmpty) throw message;
+          unawaited(globalState.syncRootProxyConfigIfRunning(force: true));
         } finally {
           if (mounted) {
             ref.read(geoUpdatingKeysProvider.notifier).remove(geoItem.key);

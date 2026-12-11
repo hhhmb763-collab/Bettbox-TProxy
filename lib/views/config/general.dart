@@ -1,6 +1,7 @@
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/models/models.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/providers/providers.dart';
 import 'package:bett_box/state.dart';
 import 'package:bett_box/views/config/network.dart';
@@ -704,10 +705,12 @@ List<Widget> get generalItems => generateSection(
     const PortItem(),
     const FindProcessItem(),
     const Ipv6Item(),
-    const AllowLanItem(),
+    // Daemon forces allow-lan dual-stack + loopback controller with its
+    // own secret; these toggles would mislead in transparent mode.
+    if (!RootProxy.enabledCached) const AllowLanItem(),
     const UnifiedDelayItem(),
     const TcpConcurrentItem(),
-    const ExternalControllerItem(),
+    if (!RootProxy.enabledCached) const ExternalControllerItem(),
   ],
 );
 
@@ -753,13 +756,24 @@ class _PortDialogState extends ConsumerState<_PortDialog> {
         );
       }),
     );
+    final transparent = RootProxy.enabledCached;
     _mixedPortController = TextEditingController(text: vm5.a.toString());
-    _portController = TextEditingController(text: vm5.b.toString());
-    _socksPortController = TextEditingController(text: vm5.c.toString());
-    _redirPortController = TextEditingController(text: vm5.d.toString());
-    _tProxyPortController = TextEditingController(text: vm5.e.toString());
+    _portController = TextEditingController(
+      text: transparent ? '0' : vm5.b.toString(),
+    );
+    _socksPortController = TextEditingController(
+      text: transparent ? '0' : vm5.c.toString(),
+    );
+    _redirPortController = TextEditingController(
+      text: transparent ? '${RootProxy.redirPort}' : vm5.d.toString(),
+    );
+    _tProxyPortController = TextEditingController(
+      text: transparent ? '${RootProxy.tproxyPort}' : vm5.e.toString(),
+    );
     _externalControllerPortController = TextEditingController(
-      text: vm5.f.toString(),
+      text: RootProxy.enabledCached
+          ? '${RootProxy.controllerPort}'
+          : vm5.f.toString(),
     );
   }
 
@@ -899,6 +913,15 @@ class _PortDialogState extends ConsumerState<_PortDialog> {
                           appLocalizations.mixedPort,
                         );
                       }
+                      if (RootProxy.enabledCached &&
+                          const {
+                            RootProxy.redirPort,
+                            RootProxy.tproxyPort,
+                            RootProxy.dnsPort,
+                            RootProxy.controllerPort,
+                          }.contains(port)) {
+                        return appLocalizations.portConflictTip;
+                      }
                       final ports = [
                         _portController.text,
                         _socksPortController.text,
@@ -922,6 +945,7 @@ class _PortDialogState extends ConsumerState<_PortDialog> {
                     maxLines: 1,
                     minLines: 1,
                     controller: _externalControllerPortController,
+                    enabled: !RootProxy.enabledCached,
                     onFieldSubmitted: (_) {
                       _handleUpdate();
                     },
@@ -970,6 +994,7 @@ class _PortDialogState extends ConsumerState<_PortDialog> {
                       maxLines: 1,
                       minLines: 1,
                       controller: _portController,
+                    enabled: !RootProxy.enabledCached,
                       onFieldSubmitted: (_) {
                         _handleUpdate();
                       },
@@ -1020,6 +1045,7 @@ class _PortDialogState extends ConsumerState<_PortDialog> {
                       maxLines: 1,
                       minLines: 1,
                       controller: _socksPortController,
+                    enabled: !RootProxy.enabledCached,
                       onFieldSubmitted: (_) {
                         _handleUpdate();
                       },
@@ -1070,6 +1096,7 @@ class _PortDialogState extends ConsumerState<_PortDialog> {
                       maxLines: 1,
                       minLines: 1,
                       controller: _redirPortController,
+                    enabled: !RootProxy.enabledCached,
                       onFieldSubmitted: (_) {
                         _handleUpdate();
                       },
@@ -1120,6 +1147,7 @@ class _PortDialogState extends ConsumerState<_PortDialog> {
                       maxLines: 1,
                       minLines: 1,
                       controller: _tProxyPortController,
+                    enabled: !RootProxy.enabledCached,
                       onFieldSubmitted: (_) {
                         _handleUpdate();
                       },

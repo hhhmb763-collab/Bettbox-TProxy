@@ -712,7 +712,9 @@ class _TrayClickBehaviorDialogState extends State<_TrayClickBehaviorDialog> {
 /// Root transparent-proxy settings (Bettbox-TProxy, Android only).
 /// Bilingual labels are inline because these strings are fork-specific.
 class RootProxySection extends StatefulWidget {
-  const RootProxySection({super.key});
+  final VoidCallback? onModeChanged;
+
+  const RootProxySection({super.key, this.onModeChanged});
 
   @override
   State<RootProxySection> createState() => _RootProxySectionState();
@@ -772,7 +774,15 @@ class _RootProxySectionState extends State<RootProxySection> {
     }
   }
 
-  Future<void> _setAutostart(bool value) => _run(() async {
+  Future<void> _setAutostart(bool value) =>
+      _run(() => _setAutostartInner(value));
+
+  Future<void> _setAutostartInner(bool value) async {
+    // Autostart without transparent mode would boot the daemon while the
+    // UI thinks VPN mode is active; enabling one enables the other.
+    if (value && !_enabled) {
+      await _setEnabled(true);
+    }
     final lists = globalState.rootProxyAccessLists();
     String? yaml;
     if (value) {
@@ -788,11 +798,32 @@ class _RootProxySectionState extends State<RootProxySection> {
       mixedPort: _mixedPort,
       bypassPackages: lists.bypass,
       onlyPackages: lists.only,
+      onlyMode:
+          globalState.config.vpnProps.accessControl.enable &&
+          globalState.config.vpnProps.accessControl.mode ==
+              AccessControlMode.acceptSelected,
       enableIpv6: globalState.config.patchClashConfig.ipv6,
       homeDir: await appPath.homeDirPath,
     );
     if (!res.ok) await _show(res.message);
-  });
+  }
+
+  /// Switch proxy mode without orphaning a running daemon/VPN: stop
+  /// whichever engine is running before flipping the mode flag.
+  Future<void> _setEnabled(bool value) async {
+    if (value == _enabled) return;
+    if (globalState.isStart || globalState.rootProxyRunning) {
+      await globalState.handleStop();
+    }
+    if (!value && _autostart) {
+      // Leaving transparent mode also removes the boot script, or the
+      // daemon would come back at boot under VPN mode.
+      await _setAutostartInner(false);
+    }
+    await RootProxy.setEnabled(value);
+    if (mounted) setState(() => _enabled = value);
+    widget.onModeChanged?.call();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -815,10 +846,7 @@ class _RootProxySectionState extends State<RootProxySection> {
           ),
           delegate: SwitchDelegate(
             value: _enabled,
-            onChanged: (value) => _run(() async {
-              await RootProxy.setEnabled(value);
-              if (mounted) setState(() => _enabled = value);
-            }),
+            onChanged: (value) => _run(() => _setEnabled(value)),
           ),
         ),
         ListItem.switchItem(
@@ -929,7 +957,21 @@ class _RootProxySectionState extends State<RootProxySection> {
           onTap: _busy
               ? null
               : () => _run(() async {
+                  final confirmed = await globalState.showMessage(
+                    message: TextSpan(
+                      text: t(
+                        '将停止守护进程、清除规则并删除 /data/adb/bettbox 与自启脚本，确定继续？',
+                        'Stop the daemon, clear rules and delete /data/adb/bettbox and the boot script?',
+                      ),
+                    ),
+                  );
+                  if (confirmed != true) return;
+                  if (globalState.isStart || globalState.rootProxyRunning) {
+                    await globalState.handleStop();
+                  }
                   final res = await RootProxy.cleanupAll();
+                  globalState.rootProxyRunning = false;
+                  widget.onModeChanged?.call();
                   await _show(res.message);
                 }),
         ),
@@ -1007,7 +1049,14 @@ class _OtherSettingViewState extends State<OtherSettingView>
   @override
   Widget build(BuildContext context) {
     List<Widget> items = [
-      if (system.isAndroid) const RootProxySection(),
+      if (system.isAndroid)
+        RootProxySection(
+          onModeChanged: () {
+            RootProxy.enabled.then((value) {
+              if (mounted) setState(() => _rootProxyEnabled = value);
+            });
+          },
+        ),
       // VPN-only settings are hidden in root transparent mode.
       if (!_rootProxyEnabled) const SmartAutoStopSection(),
       if (system.isAndroid && !_rootProxyEnabled) const DozeSuspendItem(),

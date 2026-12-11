@@ -539,6 +539,23 @@ class AppController {
       return;
     }
 
+    // Transparent mode: traffic lives in the root daemon, not the
+    // embedded core (which only does delay tests there).
+    if (RootProxy.enabledCached && globalState.rootProxyRunning) {
+      final sample = await RootProxy.trafficSample();
+      if (sample == null) return;
+      _ref.read(totalTrafficProvider.notifier).value = Traffic(
+        up: sample.upTotal,
+        down: sample.downTotal,
+      );
+      if (shouldUpdateDashboard) {
+        _ref
+            .read(trafficsProvider.notifier)
+            .addTraffic(Traffic(up: sample.up, down: sample.down));
+      }
+      return;
+    }
+
     final snapshot = await clashCore.getTrafficSnapshot();
     _ref.read(totalTrafficProvider.notifier).value = snapshot.total;
 
@@ -1726,8 +1743,13 @@ class AppController {
     await clashCore.changeProxy(
       ChangeProxyParams(groupName: groupName, proxyName: proxyName),
     );
-    if (globalState.rootProxyRunning) {
+    if (RootProxy.enabledCached &&
+        (globalState.rootProxyRunning || await RootProxy.isRunning)) {
+      globalState.rootProxyRunning = true;
       await RootProxy.changeProxy(groupName, proxyName);
+      if (_closeConnectionsOnSwitch) {
+        await RootProxy.closeAllConnections();
+      }
     }
     if (_closeConnectionsOnSwitch) {
       await clashCore.closeGroupConnections(groupName);
@@ -1838,6 +1860,14 @@ class AppController {
   }
 
   Future<void> handleClear() async {
+    // Clearing prefs would orphan a running daemon + service.d script
+    // (mode flag and secret gone, daemon still proxying). Stop first.
+    if (await RootProxy.enabled || await RootProxy.isRunning) {
+      await RootProxy.stop();
+      await RootProxy.cleanupAll();
+      globalState.rootProxyRunning = false;
+      globalState.startTime = null;
+    }
     await preferences.clearPreferences();
     await cleanWallpapers();
     commonPrint.log('Preferences cleared');

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/models/models.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/providers/providers.dart';
 import 'package:bett_box/state.dart';
 import 'package:bett_box/widgets/widgets.dart';
@@ -11,6 +12,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 bool showVpnRestartTip(WidgetRef ref) {
   if (!system.isAndroid) return false;
+  // Transparent mode syncs changes to the daemon automatically; there
+  // is no VPN to restart.
+  if (RootProxy.enabledCached) return false;
   final isVpnEnabled = ref.read(vpnSettingProvider).enable;
   final isCoreRunning = ref.read(runTimeProvider) != null;
   if (!isVpnEnabled || !isCoreRunning) return false;
@@ -716,6 +720,30 @@ class NetworkListView extends ConsumerWidget {
     final vpnSystemProxy =
         system.isAndroid &&
         ref.watch(vpnSettingProvider.select((state) => state.systemProxy));
+    // In root transparent mode there is no VpnService/TUN: every item on
+    // this page is VPN/TUN semantics and would be misleading.
+    if (RootProxy.enabledCached) {
+      final zh = Localizations.localeOf(context).languageCode == 'zh';
+      return generateListView(
+        generateSection(
+          items: [
+            ListItem(
+              title: Text(
+                zh ? 'Root 透明代理模式' : 'Root transparent proxy mode',
+              ),
+              subtitle: Text(
+                zh
+                    ? '当前不使用 VPN/TUN，本页的 VPN 与 TUN 设置不生效。'
+                          '透明代理的启停、自启与日志在「其他设置」中。'
+                    : 'VPN/TUN is not used in this mode; the VPN and TUN '
+                          'settings on this page do not apply. See Other '
+                          'Settings for transparent-proxy controls.',
+              ),
+            ),
+          ],
+        ),
+      );
+    }
     final networkItems = [
       if (system.isAndroid) ...generateSection(items: const [VPNItem()]),
       if (system.isAndroid)

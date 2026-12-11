@@ -5,6 +5,7 @@ import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/models/models.dart';
 import 'package:bett_box/pages/editor.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/pages/toolbox/common.dart';
 import 'package:bett_box/providers/providers.dart';
 import 'package:bett_box/state.dart';
@@ -895,8 +896,9 @@ class DnsListView extends ConsumerWidget {
       ...generateSection(
         title: appLocalizations.options,
         items: [
-          const StatusItem(),
-          const ListenItem(),
+          // Daemon DNS is forced enabled on 0.0.0.0:1053 (hijack target).
+          if (!RootProxy.enabledCached) const StatusItem(),
+          if (!RootProxy.enabledCached) const ListenItem(),
           const CacheAlgorithmItem(),
           const UseHostsItem(),
           const UseSystemHostsItem(),

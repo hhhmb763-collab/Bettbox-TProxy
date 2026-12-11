@@ -3,6 +3,8 @@ import 'dart:async';
 import 'package:bett_box/clash/clash.dart';
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
+import 'package:bett_box/models/core.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/state.dart';
 import 'package:bett_box/views/connection/connections.dart';
 import 'package:bett_box/widgets/widgets.dart';
@@ -51,7 +53,12 @@ class _ConnectionsCountState extends State<ConnectionsCount> {
     _isUpdating = true;
 
     try {
-      final summary = await clashCore.getConnectionsSummary();
+      // Transparent mode: connections live in the root daemon.
+      final summary = RootProxy.enabledCached
+          ? ConnectionsSummary(
+              total: await RootProxy.connectionsCount() ?? _count,
+            )
+          : await clashCore.getConnectionsSummary();
       _lastCount = summary.total;
       _lastUdp = summary.udp;
       _lastTcp = summary.tcp;

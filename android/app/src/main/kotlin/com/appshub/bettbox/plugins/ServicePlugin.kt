@@ -135,6 +135,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     mixedPort = call.argument<Int>("mixedPort") ?: 7890,
                     bypassUids = bypass,
                     onlyUids = only,
+                    onlyMode = call.argument<Boolean>("onlyMode") ?: false,
                     enableIpv6 = call.argument<Boolean>("enableIpv6") ?: true,
                 )
                 val r = RootProxyManager.start(call.argument<String>("config") ?: "", conf, call.argument<String>("homeDir"))
@@ -162,6 +163,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     mixedPort = call.argument<Int>("mixedPort") ?: 7890,
                     bypassUids = bypass,
                     onlyUids = only,
+                    onlyMode = call.argument<Boolean>("onlyMode") ?: false,
                     enableIpv6 = call.argument<Boolean>("enableIpv6") ?: true,
                 )
                 val r = RootProxyManager.setAutostart(
@@ -183,6 +185,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     mixedPort = call.argument<Int>("mixedPort") ?: 7890,
                     bypassUids = bypass,
                     onlyUids = only,
+                    onlyMode = call.argument<Boolean>("onlyMode") ?: false,
                     enableIpv6 = call.argument<Boolean>("enableIpv6") ?: true,
                 )
                 val r = RootProxyManager.reload(
@@ -252,6 +255,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         mixedPort: Int,
         bypassUids: List<Int>,
         onlyUids: List<Int>,
+        onlyMode: Boolean = false,
         enableIpv6: Boolean,
     ): String = buildString {
         appendLine("REDIR_PORT=${RootProxyManager.REDIR_PORT}")
@@ -261,6 +265,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         appendLine("APP_UID=${RootProxyManager.appUid()}")
         appendLine("BYPASS_UIDS=\"${bypassUids.joinToString(" ")}\"")
         appendLine("ONLY_UIDS=\"${onlyUids.joinToString(" ")}\"")
+        appendLine("ONLY_MODE=${if (onlyMode) 1 else 0}")
         appendLine("ENABLE_IPV6=${if (enableIpv6) 1 else 0}")
         appendLine("ROUTING_MARK=666")
     }

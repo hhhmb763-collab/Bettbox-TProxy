@@ -61,6 +61,9 @@ Future<void> updateExternalProviders(
   if (hasRuleProvider) {
     globalState.appController.applyProfileDebounce(silence: true);
   }
+  // Provider files changed on disk; push them to the daemon even when
+  // the exported YAML itself is unchanged.
+  unawaited(globalState.syncRootProxyConfigIfRunning(force: true));
   if (messages.isNotEmpty) {
     unawaited(
       globalState.showMessage(

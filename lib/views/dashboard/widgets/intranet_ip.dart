@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:bett_box/providers/app.dart';
 import 'package:bett_box/providers/config.dart';
 import 'package:bett_box/state.dart';
@@ -504,9 +505,16 @@ class _IntranetIpInfoDialogState extends ConsumerState<_IntranetIpInfoDialog> {
                 ),
               ),
             ),
-            _buildSectionHeader(appLocalizations.allowLan),
-            _buildLanSharingTile(allowLan),
-            if (allowLan && canOpenGateway && localIp.isNotEmpty) ...[
+            // Daemon listeners are loopback/firewalled; no LAN sharing
+            // in transparent mode.
+            if (!RootProxy.enabledCached) ...[
+              _buildSectionHeader(appLocalizations.allowLan),
+              _buildLanSharingTile(allowLan),
+            ],
+            if (!RootProxy.enabledCached &&
+                allowLan &&
+                canOpenGateway &&
+                localIp.isNotEmpty) ...[
               const SizedBox(height: 8),
               _buildStatTile(
                 icon: Icons.cable_rounded,

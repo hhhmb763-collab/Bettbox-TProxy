@@ -1,7 +1,7 @@
 #!/system/bin/sh
 # Bettbox-TProxy root daemon controller.
 # Installed to /data/adb/bettbox/bettbox-proxy.sh by the app (via su).
-# Subcommands: start | stop | restart | status | boot | check
+# Subcommands: start | stop | restart | status | boot | check | rules
 #
 # Architecture:
 #   TCP  -> iptables nat OUTPUT REDIRECT  -> redir-port  (9797)
@@ -27,6 +27,7 @@ DNS_PORT=1053
 APP_UID=""
 BYPASS_UIDS=""
 ONLY_UIDS=""
+ONLY_MODE=0
 MIXED_PORT=7890
 ENABLE_IPV6=1
 ENABLE_UDP_TPROXY=1
@@ -131,10 +132,14 @@ apply_rules_v4() {
     ipt -t nat -A BETTBOX_NAT_P -p tcp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
     ipt -t nat -A BETTBOX_NAT_P -p tcp --dport 853 -j REJECT --reject-with tcp-reset || return 1
     ipt -t nat -A BETTBOX_NAT_P -p tcp -j REDIRECT --to-ports $REDIR_PORT || return 1
-    if [ "$HAS_OWNER" = "1" ] && [ -n "$ONLY_UIDS" ]; then
-        for uid in $ONLY_UIDS; do
-            ipt -t nat -A BETTBOX_NAT -m owner --uid-owner "$uid" -j BETTBOX_NAT_P || return 1
-        done
+    if [ "$ONLY_MODE" = "1" ]; then
+        # Allow-list mode: only listed uids enter the proxy. An empty list
+        # (or missing xt_owner) means nothing is proxied, never everything.
+        if [ "$HAS_OWNER" = "1" ]; then
+            for uid in $ONLY_UIDS; do
+                ipt -t nat -A BETTBOX_NAT -m owner --uid-owner "$uid" -j BETTBOX_NAT_P || return 1
+            done
+        fi
         ipt -t nat -A BETTBOX_NAT -j RETURN || return 1
     else
         ipt -t nat -A BETTBOX_NAT -j BETTBOX_NAT_P || return 1
@@ -167,10 +172,12 @@ apply_rules_v4() {
     ipt -t mangle -A BETTBOX_MANGLE -p udp --dport 53 -j RETURN || return 1
     ipt -t mangle -N BETTBOX_MANGLE_P || return 1
     ipt -t mangle -A BETTBOX_MANGLE_P -p udp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
-    if [ "$HAS_OWNER" = "1" ] && [ -n "$ONLY_UIDS" ]; then
-        for uid in $ONLY_UIDS; do
-            ipt -t mangle -A BETTBOX_MANGLE -m owner --uid-owner "$uid" -j BETTBOX_MANGLE_P || return 1
-        done
+    if [ "$ONLY_MODE" = "1" ]; then
+        if [ "$HAS_OWNER" = "1" ]; then
+            for uid in $ONLY_UIDS; do
+                ipt -t mangle -A BETTBOX_MANGLE -m owner --uid-owner "$uid" -j BETTBOX_MANGLE_P || return 1
+            done
+        fi
         ipt -t mangle -A BETTBOX_MANGLE -j RETURN || return 1
     else
         ipt -t mangle -A BETTBOX_MANGLE -j BETTBOX_MANGLE_P || return 1
@@ -196,10 +203,12 @@ apply_rules_v6() {
     ipt6 -t nat -A BETTBOX_NAT6_P -p tcp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
     ipt6 -t nat -A BETTBOX_NAT6_P -p tcp --dport 853 -j REJECT --reject-with tcp-reset || return 1
     ipt6 -t nat -A BETTBOX_NAT6_P -p tcp -j REDIRECT --to-ports $REDIR_PORT || return 1
-    if [ "$HAS_OWNER" = "1" ] && [ -n "$ONLY_UIDS" ]; then
-        for uid in $ONLY_UIDS; do
-            ipt6 -t nat -A BETTBOX_NAT6 -m owner --uid-owner "$uid" -j BETTBOX_NAT6_P || return 1
-        done
+    if [ "$ONLY_MODE" = "1" ]; then
+        if [ "$HAS_OWNER" = "1" ]; then
+            for uid in $ONLY_UIDS; do
+                ipt6 -t nat -A BETTBOX_NAT6 -m owner --uid-owner "$uid" -j BETTBOX_NAT6_P || return 1
+            done
+        fi
         ipt6 -t nat -A BETTBOX_NAT6 -j RETURN || return 1
     else
         ipt6 -t nat -A BETTBOX_NAT6 -j BETTBOX_NAT6_P || return 1
@@ -230,10 +239,12 @@ apply_rules_v6() {
     ipt6 -t mangle -A BETTBOX_MANGLE6 -p udp --dport 53 -j RETURN || return 1
     ipt6 -t mangle -N BETTBOX_MANGLE6_P || return 1
     ipt6 -t mangle -A BETTBOX_MANGLE6_P -p udp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
-    if [ "$HAS_OWNER" = "1" ] && [ -n "$ONLY_UIDS" ]; then
-        for uid in $ONLY_UIDS; do
-            ipt6 -t mangle -A BETTBOX_MANGLE6 -m owner --uid-owner "$uid" -j BETTBOX_MANGLE6_P || return 1
-        done
+    if [ "$ONLY_MODE" = "1" ]; then
+        if [ "$HAS_OWNER" = "1" ]; then
+            for uid in $ONLY_UIDS; do
+                ipt6 -t mangle -A BETTBOX_MANGLE6 -m owner --uid-owner "$uid" -j BETTBOX_MANGLE6_P || return 1
+            done
+        fi
         ipt6 -t mangle -A BETTBOX_MANGLE6 -j RETURN || return 1
     else
         ipt6 -t mangle -A BETTBOX_MANGLE6 -j BETTBOX_MANGLE6_P || return 1
@@ -470,6 +481,22 @@ cmd_check() {
     return 0
 }
 
+cmd_rules() {
+    # Reapply iptables from current proxy.conf without touching the
+    # daemon (config hot-reload path: access lists / IPv6 / mixed port).
+    daemon_alive || { echo "RULES_SKIP daemon not running"; return 0; }
+    clear_rules
+    if ! apply_rules_v4; then
+        event "FAILED: rules reapply v4 failed"
+        clear_rules
+        return 1
+    fi
+    apply_rules_v6 || log "rules reapply: IPv6 rules failed"
+    event "rules reapplied"
+    echo "RULES_OK"
+    return 0
+}
+
 case "$1" in
     start)   cmd_start ;;
     stop)    cmd_stop ;;
@@ -478,5 +505,6 @@ case "$1" in
     boot)    cmd_boot ;;
     check)   cmd_check ;;
     watchdog) cmd_watchdog ;;
-    *) echo "usage: $0 {start|stop|restart|status|boot|check}" >&2; exit 2 ;;
+    rules) cmd_rules ;;
+    *) echo "usage: $0 {start|stop|restart|status|boot|check|rules}" >&2; exit 2 ;;
 esac
