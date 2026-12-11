@@ -258,7 +258,7 @@ object RootProxyManager {
         else -> "generic"
     }
 
-    /** Parse CONTROLLER_PORT=/ACTUAL_MIXED_PORT= lines from script output. */
+    /** Parse CONTROLLER_PORT and ACTUAL_MIXED_PORT lines from script output. */
     fun parseActualPorts(out: String): Pair<Int, Int> {
         val controller = Regex("""CONTROLLER_PORT=(\d+)""").find(out)
             ?.groupValues?.get(1)?.toIntOrNull() ?: 0
