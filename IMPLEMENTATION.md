@@ -45,6 +45,10 @@ Root 守护进程 (mihomo arm64, setsid 脱离 App 进程组)
 
 订阅更新/切换配置/改设置后（syncColdStart 路径）自动同步新配置并 PUT /configs 热重载，失败则重启守护进程。节点选择经 controller 同步且 store-selected 持久化到守护 home 的 cache.db。
 
+## 透明代理日志页
+
+设置专区入口「透明代理日志」：运行日志（logs/mihomo.log）/启动日志（logs/startup.log）双 tab，等级筛选（全部/Debug/Info/Warning/Error，解析 level= 与 [INF]/[WRN]/[ERR]，解析不到归 Info 不丢弃，颜色标注），关键词搜索，跟随模式自动刷新，加载更多分页（尾部行数递增，不整文件读入），长按复制单条、复制筛选/全部、导出文件、清空。首页组件点击跳转此页。
+
 ## 首页「启动日志」组件
 
 DashboardWidget.startupLog（仅 Android，首页编辑可添加/移除/调大小）：显示 `/data/adb/bettbox/logs/startup.log` 尾部，10s 轻量刷新，点击展开完整日志可复制/清空。脚本与 App 启停、开机自启、看门狗重启、内核更新均写入带时间戳事件；日志 256KB 轮转。
@@ -75,7 +79,8 @@ DashboardWidget.startupLog（仅 Android，首页编辑可添加/移除/调大�
 - 脚本 dry-run（mock iptables/ip + 假守护进程）：start/status/stop/check 均通过，规则调用序列核对（owner 豁免、DNS/TCP REDIRECT、UDP MARK→TPROXY、v6 同构）。
 - 守护配置用官方 Mihomo v1.19.34（linux-amd64 同版本）`-t` 校验通过；实跑确认 9797/1053/7890 双栈监听、controller 127.0.0.1:9090 + secret 可用；非 root 时 TPROXY 监听报 operation not permitted，印证必须 root 守护进程。
 - 内置 arm64 二进制 ELF LOAD 对齐 0x4000（16KB 页兼容）。
-- 未做：本地 Flutter 构建（云端 Actions 构建为准）；真机 root/iptables 行为。
+- 未做：本地 Flutter 构建（本机内存不足，云端 Actions 构建为准）；真机 root/iptables 行为。
+- CI 阻塞（2026-12-11）：gh token 只有 repo scope、无 workflow scope，无法推送 .github/workflows/build.yaml（GitHub 拒绝）。workflow 定义暂存 docs/build-workflow.yaml；给 token 加 workflow scope（`gh auth refresh -h github.com -s workflow`）后把该文件移到 .github/workflows/build.yaml 并推 tag v0.0.1，即自动构建并发布 Release。签名 Secrets 已设置。
 
 ## 真机测试步骤（Ace 5）
 
