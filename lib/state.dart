@@ -662,9 +662,12 @@ class GlobalState {
     out = _sanitizeFakeIpRange(out);
     // The daemon runs as root; never let a profile NTP block write the
     // system clock.
-    out = out.replaceAll(
+    // NB: Dart replaceAll does not interpret $1 in the replacement
+    // string; use replaceAllMapped so the key survives (a literal
+    // "$1 false" line broke the daemon config YAML).
+    out = out.replaceAllMapped(
       RegExp(r'^(\s+write-to-system:)\s*\S+', multiLine: true),
-      r'$1 false',
+      (m) => '${m.group(1)} false',
     );
     // tun must stay off in the daemon even if the profile enables it.
     out = out.replaceFirstMapped(

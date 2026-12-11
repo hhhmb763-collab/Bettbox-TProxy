@@ -335,7 +335,11 @@ start_daemon() {
     [ -x "$BIN" ] || { log "ERROR: $BIN missing or not executable"; return 1; }
     [ -f "$CONF" ] || { log "ERROR: $CONF missing"; return 1; }
     if ! "$BIN" -t -d "$BASE" -f "$CONF" > "$BASE/run/config-test.log" 2>&1; then
-        log "ERROR: config test failed, see $BASE/run/config-test.log"
+        # Surface the concrete yaml error in the start alert/startup
+        # log so users can report it without digging for the file.
+        detail=$(sed -n 's/.*msg="\([^"]*\)".*/\1/p' "$BASE/run/config-test.log" | head -n 1)
+        [ -n "$detail" ] || detail=$(tail -n 1 "$BASE/run/config-test.log")
+        log "ERROR: config test failed: $detail (see $BASE/run/config-test.log)"
         return 1
     fi
     # Port precheck: refuse to fight another process for our ports.
