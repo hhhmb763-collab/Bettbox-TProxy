@@ -88,3 +88,5 @@ app.*.map.json
 !IMPLEMENTATION.md
 *.jks
 keystore*
+
+!release-notes/*.md
