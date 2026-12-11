@@ -267,7 +267,7 @@ object RootProxyManager {
         return controller to mixed
     }
 
-    /** Actual ports recorded by the script in $BASE/run/*.port. */
+    /** Actual ports recorded by the script under run dir. */
     fun actualPorts(): Pair<Int, Int> {
         val (_, out) = suExec(
             "echo CONTROLLER_PORT=\$(cat $BASE/run/controller.port 2>/dev/null); " +
