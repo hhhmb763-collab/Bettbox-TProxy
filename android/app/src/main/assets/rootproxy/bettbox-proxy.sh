@@ -54,8 +54,42 @@ TCP_TPROXY=0
 PRIVATE_V4="0.0.0.0/8 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
 PRIVATE_V6="::1/128 fe80::/10 fc00::/7 ff00::/8"
 
-ipt()  { iptables -w 5 "$@" 2>/dev/null; }
-ipt6() { ip6tables -w 5 "$@" 2>/dev/null; }
+# Rule diagnostics: when IPT_DIAG=1 (applying rules), every failed
+# iptables/ip command is logged with its full argv + stderr to stdout
+# (start-failure alert) and startup.log, instead of a bare
+# "applying IPv4 rules failed". IPT_TRY=1 marks a first-choice variant
+# that has a compatible fallback, so its failure is not logged as an
+# error unless the fallback also fails. Cleanup/probe paths keep
+# IPT_DIAG=0 because failures there are expected.
+IPT_DIAG=0
+IPT_TRY=0
+LAST_RULE_ERROR=""
+rule_failed() {
+    LAST_RULE_ERROR="$1 :: $2"
+    log "ERROR: rule failed: $LAST_RULE_ERROR"
+    event "FAILED: rule failed: $LAST_RULE_ERROR"
+}
+ipt() {
+    out=$(iptables -w 5 "$@" 2>&1); rc=$?
+    if [ $rc -ne 0 ] && [ "$IPT_DIAG" = "1" ] && [ "$IPT_TRY" != "1" ]; then
+        rule_failed "iptables $*" "$out"
+    fi
+    return $rc
+}
+ipt6() {
+    out=$(ip6tables -w 5 "$@" 2>&1); rc=$?
+    if [ $rc -ne 0 ] && [ "$IPT_DIAG" = "1" ] && [ "$IPT_TRY" != "1" ]; then
+        rule_failed "ip6tables $*" "$out"
+    fi
+    return $rc
+}
+run_ip() {
+    out=$(ip "$@" 2>&1); rc=$?
+    if [ $rc -ne 0 ] && [ "$IPT_DIAG" = "1" ] && [ "$IPT_TRY" != "1" ]; then
+        rule_failed "ip $*" "$out"
+    fi
+    return $rc
+}
 
 log() { echo "[bettbox-proxy] $*"; }
 
@@ -82,6 +116,7 @@ daemon_alive() {
 
 # ---------------------------------------------------------------- rules ---
 clear_rules() {
+    IPT_DIAG=0
     # IPv4
     while ipt -t nat -C OUTPUT -j BETTBOX_NAT; do ipt -t nat -D OUTPUT -j BETTBOX_NAT; done
     while ipt -t mangle -C OUTPUT -p udp -j BETTBOX_MANGLE; do ipt -t mangle -D OUTPUT -p udp -j BETTBOX_MANGLE; done
@@ -113,19 +148,113 @@ clear_rules() {
     return 0
 }
 
+
+# --- rule compatibility helpers (ColorOS/Android kernel variants) ---
+# Each tries the preferred form, then a compatible fallback, and only
+# fails (with the diagnostic above) when every form fails. Optional
+# protections degrade to a loud WARN instead of aborting the start.
+new_chain() { # cmd table chain
+    IPT_TRY=1; $1 -t $2 -N $3; rc=$?; IPT_TRY=0
+    [ $rc -eq 0 ] && return 0
+    # Chain may already exist (stale from a crashed run): flush+reuse.
+    IPT_TRY=1; $1 -t $2 -F $3; rc=$?; IPT_TRY=0
+    if [ $rc -eq 0 ]; then
+        log "WARN: chain $3 already existed, flushed and reused"
+        event "WARN: chain $3 already existed, flushed and reused"
+        return 0
+    fi
+    $1 -t $2 -N $3
+}
+add_mark_return() { # cmd table chain
+    IPT_TRY=1; $1 -t $2 -A $3 -m mark --mark $ROUTING_MARK -j RETURN; rc=$?; IPT_TRY=0
+    [ $rc -eq 0 ] && return 0
+    $1 -t $2 -A $3 --mark $ROUTING_MARK -j RETURN
+}
+add_owner_return() { # cmd table chain uid (non-essential bypass)
+    [ "$HAS_OWNER" = "1" ] || return 0
+    IPT_TRY=1; $1 -t $2 -A $3 -m owner --uid-owner "$4" -j RETURN; rc=$?; IPT_TRY=0
+    if [ $rc -ne 0 ]; then
+        HAS_OWNER=0
+        log "WARN: xt_owner rule failed on this kernel; per-app bypass disabled"
+        event "WARN: xt_owner rule failed; per-app bypass/only lists disabled"
+    fi
+    return 0
+}
+add_redirect() { # cmd chain proto dport-or-empty to-port
+    if [ -n "$4" ]; then match="-p $3 --dport $4"; else match="-p $3"; fi
+    IPT_TRY=1; $1 -t nat -A $2 $match -j REDIRECT --to-ports $5; rc=$?; IPT_TRY=0
+    [ $rc -eq 0 ] && return 0
+    $1 -t nat -A $2 $match -j REDIRECT --to-port $5
+}
+add_reject853() { # cmd chain; private-DNS block, optional
+    IPT_TRY=1; $1 -t nat -A $2 -p tcp --dport 853 -j REJECT --reject-with tcp-reset; rc=$?; IPT_TRY=0
+    [ $rc -eq 0 ] && return 0
+    IPT_TRY=1; $1 -t nat -A $2 -p tcp --dport 853 -j DROP; rc=$?; IPT_TRY=0
+    [ $rc -eq 0 ] && return 0
+    log "WARN: cannot block tcp/853 in nat on this kernel; disable Android Private DNS manually"
+    event "WARN: tcp/853 block unsupported; disable Android Private DNS manually"
+    return 0
+}
+add_multiport() { # cmd table chain proto ports-csv target
+    IPT_TRY=1; $1 -t $2 -A $3 -p $4 -m multiport --dports $5 -j $6; rc=$?; IPT_TRY=0
+    [ $rc -eq 0 ] && return 0
+    log "WARN: multiport unsupported, falling back to per-port rules ($5)"
+    old_ifs=$IFS; IFS=,
+    for port in $5; do
+        IFS=$old_ifs
+        $1 -t $2 -A $3 -p $4 --dport $port -j $6 || return 1
+        IFS=,
+    done
+    IFS=$old_ifs
+    return 0
+}
+add_mark_target() { # cmd chain proto
+    IPT_TRY=1; $1 -t mangle -A $2 -p $3 -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK; rc=$?; IPT_TRY=0
+    [ $rc -eq 0 ] && return 0
+    log "WARN: MARK --set-xmark unsupported, falling back to --set-mark"
+    event "WARN: MARK --set-xmark unsupported; using --set-mark"
+    $1 -t mangle -A $2 -p $3 -j MARK --set-mark $TPROXY_MARK
+}
+add_tproxy() { # cmd chain proto port on-ip
+    IPT_TRY=1; $1 -t mangle -A $2 -p $3 -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
+        -j TPROXY --on-port $4 --on-ip $5 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK; rc=$?; IPT_TRY=0
+    [ $rc -eq 0 ] && return 0
+    log "WARN: TPROXY --tproxy-mark form failed, retrying without it"
+    event "WARN: TPROXY --tproxy-mark form failed; retrying without it"
+    $1 -t mangle -A $2 -p $3 -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
+        -j TPROXY --on-port $4 --on-ip $5
+}
+ip_rule_add() { # family-args... (tolerates already-existing rule)
+    IPT_TRY=1; run_ip "$@" rule add fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE pref 100; rc=$?; IPT_TRY=0
+    [ $rc -eq 0 ] && return 0
+    if ip "$@" rule show 2>/dev/null | grep -q "fwmark.*lookup $ROUTE_TABLE"; then
+        log "WARN: ip rule fwmark $TPROXY_MARK table $ROUTE_TABLE already exists, reusing"
+        return 0
+    fi
+    run_ip "$@" rule add fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE pref 100
+}
+ip_route_add_local() { # family-args... dest
+    dest=$1; shift
+    IPT_TRY=1; run_ip "$@" route add local $dest dev lo table $ROUTE_TABLE; rc=$?; IPT_TRY=0
+    [ $rc -eq 0 ] && return 0
+    if ip "$@" route show table $ROUTE_TABLE 2>/dev/null | grep -q "local $dest"; then
+        log "WARN: local route $dest table $ROUTE_TABLE already exists, reusing"
+        return 0
+    fi
+    run_ip "$@" route add local $dest dev lo table $ROUTE_TABLE
+}
+
 # $1 = ipt|ipt6, $2 = chain, $3 = private cidrs
 add_bypass_rules() {
     cmd=$1; chain=$2; cidrs=$3
     # daemon's own outbound traffic (mihomo routing-mark)
-    $cmd -t nat -A $chain -m mark --mark $ROUTING_MARK -j RETURN || return 1
-    if [ "$HAS_OWNER" = "1" ] && [ -n "$APP_UID" ]; then
-        $cmd -t nat -A $chain -m owner --uid-owner "$APP_UID" -j RETURN || return 1
+    add_mark_return $cmd nat $chain || return 1
+    if [ -n "$APP_UID" ]; then
+        add_owner_return $cmd nat $chain "$APP_UID"
     fi
-    if [ "$HAS_OWNER" = "1" ]; then
-        for uid in $BYPASS_UIDS; do
-            $cmd -t nat -A $chain -m owner --uid-owner "$uid" -j RETURN || return 1
-        done
-    fi
+    for uid in $BYPASS_UIDS; do
+        add_owner_return $cmd nat $chain "$uid"
+    done
     for cidr in $cidrs; do
         $cmd -t nat -A $chain -d "$cidr" -j RETURN || return 1
     done
@@ -133,24 +262,25 @@ add_bypass_rules() {
 }
 
 apply_rules_v4() {
+    IPT_DIAG=1; LAST_RULE_ERROR=""
     if [ "$USE_TPROXY" = "1" ]; then
         # policy routing for marked traffic -> lo -> PREROUTING TPROXY
-        ip rule add fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE pref 100 || return 1
-        ip route add local 0.0.0.0/0 dev lo table $ROUTE_TABLE || return 1
+        ip_rule_add || return 1
+        ip_route_add_local 0.0.0.0/0 || return 1
         # TPROXY needs relaxed rp_filter
         for f in /proc/sys/net/ipv4/conf/all/rp_filter /proc/sys/net/ipv4/conf/default/rp_filter /proc/sys/net/ipv4/conf/lo/rp_filter; do
             [ -w "$f" ] && echo 0 > "$f" 2>/dev/null
         done
     fi
 
-    ipt -t nat -N BETTBOX_NAT || return 1
-    ipt -t nat -N BETTBOX_NAT_P || return 1
+    new_chain ipt nat BETTBOX_NAT || return 1
+    new_chain ipt nat BETTBOX_NAT_P || return 1
     add_bypass_rules ipt BETTBOX_NAT "$PRIVATE_V4" || return 1
-    ipt -t nat -A BETTBOX_NAT_P -p udp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
-    ipt -t nat -A BETTBOX_NAT_P -p tcp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
-    ipt -t nat -A BETTBOX_NAT_P -p tcp --dport 853 -j REJECT --reject-with tcp-reset || return 1
+    add_redirect ipt BETTBOX_NAT_P udp 53 $DNS_PORT || return 1
+    add_redirect ipt BETTBOX_NAT_P tcp 53 $DNS_PORT || return 1
+    add_reject853 ipt BETTBOX_NAT_P
     if [ "$HAS_REDIR" = "1" ]; then
-        ipt -t nat -A BETTBOX_NAT_P -p tcp -j REDIRECT --to-ports $REDIR_PORT || return 1
+        add_redirect ipt BETTBOX_NAT_P tcp "" $REDIR_PORT || return 1
     fi
     if [ "$ONLY_MODE" = "1" ]; then
         # Allow-list mode: only listed uids enter the proxy. An empty list
@@ -172,37 +302,35 @@ apply_rules_v4() {
     [ "$HAS_TPROXY" = "1" ] && in_tcp="$TPROXY_PORT,$in_tcp"
     in_udp="$DNS_PORT,$MIXED_PORT"
     [ "$HAS_TPROXY" = "1" ] && in_udp="$TPROXY_PORT,$in_udp"
-    ipt -t filter -N BETTBOX_IN || return 1
+    new_chain ipt filter BETTBOX_IN || return 1
     ipt -t filter -A BETTBOX_IN -i lo -j RETURN || return 1
-    ipt -t filter -A BETTBOX_IN -p tcp -m multiport --dports $in_tcp -j DROP || return 1
-    ipt -t filter -A BETTBOX_IN -p udp -m multiport --dports $in_udp -j DROP || return 1
+    add_multiport ipt filter BETTBOX_IN tcp $in_tcp DROP || return 1
+    add_multiport ipt filter BETTBOX_IN udp $in_udp DROP || return 1
     ipt -t filter -I INPUT 1 -j BETTBOX_IN || return 1
 
     [ "$USE_TPROXY" = "1" ] || return 0
-    ipt -t mangle -N BETTBOX_MANGLE || return 1
-    ipt -t mangle -A BETTBOX_MANGLE -m mark --mark $ROUTING_MARK -j RETURN || return 1
-    if [ "$HAS_OWNER" = "1" ] && [ -n "$APP_UID" ]; then
-        ipt -t mangle -A BETTBOX_MANGLE -m owner --uid-owner "$APP_UID" -j RETURN || return 1
+    new_chain ipt mangle BETTBOX_MANGLE || return 1
+    add_mark_return ipt mangle BETTBOX_MANGLE || return 1
+    if [ -n "$APP_UID" ]; then
+        add_owner_return ipt mangle BETTBOX_MANGLE "$APP_UID"
     fi
-    if [ "$HAS_OWNER" = "1" ]; then
-        for uid in $BYPASS_UIDS; do
-            ipt -t mangle -A BETTBOX_MANGLE -m owner --uid-owner "$uid" -j RETURN || return 1
-        done
-    fi
+    for uid in $BYPASS_UIDS; do
+        add_owner_return ipt mangle BETTBOX_MANGLE "$uid"
+    done
     for cidr in $PRIVATE_V4; do
         ipt -t mangle -A BETTBOX_MANGLE -d "$cidr" -j RETURN || return 1
     done
     # DNS already handled by nat REDIRECT; do not mark it.
     # IMS/VoWiFi and mDNS stay direct (calls / LAN discovery).
-    ipt -t mangle -A BETTBOX_MANGLE -p udp -m multiport --dports 500,4500,5353 -j RETURN || return 1
+    add_multiport ipt mangle BETTBOX_MANGLE udp 500,4500,5353 RETURN || return 1
     ipt -t mangle -A BETTBOX_MANGLE -p udp --dport 53 -j RETURN || return 1
     ipt -t mangle -A BETTBOX_MANGLE -p tcp --dport 53 -j RETURN || return 1
     ipt -t mangle -A BETTBOX_MANGLE -p tcp --dport 853 -j RETURN || return 1
-    ipt -t mangle -N BETTBOX_MANGLE_P || return 1
-    ipt -t mangle -A BETTBOX_MANGLE_P -p udp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
+    new_chain ipt mangle BETTBOX_MANGLE_P || return 1
+    add_mark_target ipt BETTBOX_MANGLE_P udp || return 1
     if [ "$TCP_TPROXY" = "1" ]; then
         # tproxy-only mode: TCP is taken over by TPROXY as well.
-        ipt -t mangle -A BETTBOX_MANGLE_P -p tcp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
+        add_mark_target ipt BETTBOX_MANGLE_P tcp || return 1
     fi
     if [ "$ONLY_MODE" = "1" ]; then
         if [ "$HAS_OWNER" = "1" ]; then
@@ -220,12 +348,10 @@ apply_rules_v4() {
         ipt -t mangle -I OUTPUT 1 -p udp -j BETTBOX_MANGLE || return 1
     fi
 
-    ipt -t mangle -N BETTBOX_PRE || return 1
-    ipt -t mangle -A BETTBOX_PRE -p udp -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
-        -j TPROXY --on-port $TPROXY_PORT --on-ip 127.0.0.1 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK || return 1
+    new_chain ipt mangle BETTBOX_PRE || return 1
+    add_tproxy ipt BETTBOX_PRE udp $TPROXY_PORT 127.0.0.1 || return 1
     if [ "$TCP_TPROXY" = "1" ]; then
-        ipt -t mangle -A BETTBOX_PRE -p tcp -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
-            -j TPROXY --on-port $TPROXY_PORT --on-ip 127.0.0.1 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK || return 1
+        add_tproxy ipt BETTBOX_PRE tcp $TPROXY_PORT 127.0.0.1 || return 1
     fi
     ipt -t mangle -I PREROUTING 1 -j BETTBOX_PRE || return 1
     return 0
@@ -233,19 +359,20 @@ apply_rules_v4() {
 
 apply_rules_v6() {
     [ "$ENABLE_IPV6" = "1" ] || return 0
+    IPT_DIAG=1; LAST_RULE_ERROR=""
     if [ "$USE_TPROXY" = "1" ]; then
-        ip -6 rule add fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE pref 100 || return 1
-        ip -6 route add local ::/0 dev lo table $ROUTE_TABLE || return 1
+        ip_rule_add -6 || return 1
+        ip_route_add_local ::/0 -6 || return 1
     fi
 
-    ipt6 -t nat -N BETTBOX_NAT6 || return 1
-    ipt6 -t nat -N BETTBOX_NAT6_P || return 1
+    new_chain ipt6 nat BETTBOX_NAT6 || return 1
+    new_chain ipt6 nat BETTBOX_NAT6_P || return 1
     add_bypass_rules ipt6 BETTBOX_NAT6 "$PRIVATE_V6" || return 1
-    ipt6 -t nat -A BETTBOX_NAT6_P -p udp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
-    ipt6 -t nat -A BETTBOX_NAT6_P -p tcp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
-    ipt6 -t nat -A BETTBOX_NAT6_P -p tcp --dport 853 -j REJECT --reject-with tcp-reset || return 1
+    add_redirect ipt6 BETTBOX_NAT6_P udp 53 $DNS_PORT || return 1
+    add_redirect ipt6 BETTBOX_NAT6_P tcp 53 $DNS_PORT || return 1
+    add_reject853 ipt6 BETTBOX_NAT6_P
     if [ "$HAS_REDIR" = "1" ]; then
-        ipt6 -t nat -A BETTBOX_NAT6_P -p tcp -j REDIRECT --to-ports $REDIR_PORT || return 1
+        add_redirect ipt6 BETTBOX_NAT6_P tcp "" $REDIR_PORT || return 1
     fi
     if [ "$ONLY_MODE" = "1" ]; then
         if [ "$HAS_OWNER" = "1" ]; then
@@ -263,35 +390,33 @@ apply_rules_v6() {
     [ "$HAS_TPROXY" = "1" ] && in_tcp="$TPROXY_PORT,$in_tcp"
     in_udp="$DNS_PORT,$MIXED_PORT"
     [ "$HAS_TPROXY" = "1" ] && in_udp="$TPROXY_PORT,$in_udp"
-    ipt6 -t filter -N BETTBOX_IN6 || return 1
+    new_chain ipt6 filter BETTBOX_IN6 || return 1
     ipt6 -t filter -A BETTBOX_IN6 -i lo -j RETURN || return 1
-    ipt6 -t filter -A BETTBOX_IN6 -p tcp -m multiport --dports $in_tcp -j DROP || return 1
-    ipt6 -t filter -A BETTBOX_IN6 -p udp -m multiport --dports $in_udp -j DROP || return 1
+    add_multiport ipt6 filter BETTBOX_IN6 tcp $in_tcp DROP || return 1
+    add_multiport ipt6 filter BETTBOX_IN6 udp $in_udp DROP || return 1
     ipt6 -t filter -I INPUT 1 -j BETTBOX_IN6 || return 1
 
     [ "$USE_TPROXY" = "1" ] || return 0
-    ipt6 -t mangle -N BETTBOX_MANGLE6 || return 1
-    ipt6 -t mangle -A BETTBOX_MANGLE6 -m mark --mark $ROUTING_MARK -j RETURN || return 1
-    if [ "$HAS_OWNER" = "1" ] && [ -n "$APP_UID" ]; then
-        ipt6 -t mangle -A BETTBOX_MANGLE6 -m owner --uid-owner "$APP_UID" -j RETURN || return 1
+    new_chain ipt6 mangle BETTBOX_MANGLE6 || return 1
+    add_mark_return ipt6 mangle BETTBOX_MANGLE6 || return 1
+    if [ -n "$APP_UID" ]; then
+        add_owner_return ipt6 mangle BETTBOX_MANGLE6 "$APP_UID"
     fi
-    if [ "$HAS_OWNER" = "1" ]; then
-        for uid in $BYPASS_UIDS; do
-            ipt6 -t mangle -A BETTBOX_MANGLE6 -m owner --uid-owner "$uid" -j RETURN || return 1
-        done
-    fi
+    for uid in $BYPASS_UIDS; do
+        add_owner_return ipt6 mangle BETTBOX_MANGLE6 "$uid"
+    done
     for cidr in $PRIVATE_V6; do
         ipt6 -t mangle -A BETTBOX_MANGLE6 -d "$cidr" -j RETURN || return 1
     done
     # IMS/VoWiFi and mDNS stay direct (calls / LAN discovery)
-    ipt6 -t mangle -A BETTBOX_MANGLE6 -p udp -m multiport --dports 500,4500,5353 -j RETURN || return 1
+    add_multiport ipt6 mangle BETTBOX_MANGLE6 udp 500,4500,5353 RETURN || return 1
     ipt6 -t mangle -A BETTBOX_MANGLE6 -p udp --dport 53 -j RETURN || return 1
     ipt6 -t mangle -A BETTBOX_MANGLE6 -p tcp --dport 53 -j RETURN || return 1
     ipt6 -t mangle -A BETTBOX_MANGLE6 -p tcp --dport 853 -j RETURN || return 1
-    ipt6 -t mangle -N BETTBOX_MANGLE6_P || return 1
-    ipt6 -t mangle -A BETTBOX_MANGLE6_P -p udp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
+    new_chain ipt6 mangle BETTBOX_MANGLE6_P || return 1
+    add_mark_target ipt6 BETTBOX_MANGLE6_P udp || return 1
     if [ "$TCP_TPROXY" = "1" ]; then
-        ipt6 -t mangle -A BETTBOX_MANGLE6_P -p tcp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
+        add_mark_target ipt6 BETTBOX_MANGLE6_P tcp || return 1
     fi
     if [ "$ONLY_MODE" = "1" ]; then
         if [ "$HAS_OWNER" = "1" ]; then
@@ -309,18 +434,17 @@ apply_rules_v6() {
         ipt6 -t mangle -I OUTPUT 1 -p udp -j BETTBOX_MANGLE6 || return 1
     fi
 
-    ipt6 -t mangle -N BETTBOX_PRE6 || return 1
-    ipt6 -t mangle -A BETTBOX_PRE6 -p udp -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
-        -j TPROXY --on-port $TPROXY_PORT --on-ip ::1 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK || return 1
+    new_chain ipt6 mangle BETTBOX_PRE6 || return 1
+    add_tproxy ipt6 BETTBOX_PRE6 udp $TPROXY_PORT ::1 || return 1
     if [ "$TCP_TPROXY" = "1" ]; then
-        ipt6 -t mangle -A BETTBOX_PRE6 -p tcp -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
-            -j TPROXY --on-port $TPROXY_PORT --on-ip ::1 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK || return 1
+        add_tproxy ipt6 BETTBOX_PRE6 tcp $TPROXY_PORT ::1 || return 1
     fi
     ipt6 -t mangle -I PREROUTING 1 -j BETTBOX_PRE6 || return 1
     return 0
 }
 
 rules_present() {
+    IPT_DIAG=0
     ipt -t nat -C OUTPUT -j BETTBOX_NAT || return 1
     [ "$USE_TPROXY" = "1" ] || return 0
     ipt -t mangle -C PREROUTING -j BETTBOX_PRE
@@ -629,8 +753,8 @@ cmd_start() {
     start_daemon || { event "FAILED: daemon start failed (see logs/mihomo.log)"; clear_rules; return 1; }
     echo "STAGE:applyingRules"
     if ! apply_rules_v4; then
-        event "FAILED: applying IPv4 rules failed, rolled back"
-        log "ERROR: applying IPv4 rules failed, rolling back"
+        event "FAILED: applying IPv4 rules failed, rolled back: $LAST_RULE_ERROR"
+        log "ERROR: applying IPv4 rules failed, rolling back: $LAST_RULE_ERROR"
         clear_rules; stop_daemon
         return 1
     fi
@@ -723,6 +847,7 @@ cmd_boot() {
 }
 
 cmd_check() {
+    IPT_DIAG=0
     echo "uid=$(id -u)"
     echo "redir-port=$REDIR_PORT tproxy-port=$TPROXY_PORT dns-port=$DNS_PORT"
     echo "iptables=$(command -v iptables || echo missing)"
@@ -743,7 +868,23 @@ cmd_check() {
     else
         echo "xt_owner=unknown-or-fail"
     fi
+    # Feature probes for the exact matches/targets the rules use, so a
+    # ColorOS kernel gap is visible before start. Rules fall back where
+    # possible (per-port, --set-mark, DROP) and log the concrete
+    # failing command when they cannot. comment/addrtype/conntrack/
+    # socket/iprange are not used by our rules.
+    ipt -t mangle -A BETTBOX_PROBE -p udp -m multiport --dports 500,4500 -j RETURN \
+        && echo "multiport=ok" || echo "multiport=fail(per-port fallback)"
+    ipt -t mangle -A BETTBOX_PROBE -p udp -j MARK --set-xmark 1/1 \
+        && echo "mark_set_xmark=ok" || echo "mark_set_xmark=fail(--set-mark fallback)"
     ipt -t mangle -F BETTBOX_PROBE; ipt -t mangle -X BETTBOX_PROBE
+    if ipt -t nat -N BETTBOX_PROBE_NAT; then
+        ipt -t nat -A BETTBOX_PROBE_NAT -p tcp --dport 853 -j REJECT --reject-with tcp-reset \
+            && echo "nat_reject=ok" || echo "nat_reject=fail(DROP/skip fallback)"
+        ipt -t nat -F BETTBOX_PROBE_NAT; ipt -t nat -X BETTBOX_PROBE_NAT
+    else
+        echo "nat_reject=unknown"
+    fi
     if ipt6 -t nat -N BETTBOX_PROBE6; then echo "ip6_nat=ok"; ipt6 -t nat -X BETTBOX_PROBE6; else echo "ip6_nat=fail"; fi
     [ -x "$BIN" ] && "$BIN" -v 2>/dev/null | head -1
     return 0
@@ -760,7 +901,7 @@ cmd_rules() {
     fi
     clear_rules
     if ! apply_rules_v4; then
-        event "FAILED: rules reapply v4 failed"
+        event "FAILED: rules reapply v4 failed: $LAST_RULE_ERROR"
         clear_rules
         return 1
     fi
