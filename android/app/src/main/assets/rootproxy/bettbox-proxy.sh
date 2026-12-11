@@ -1,0 +1,482 @@
+#!/system/bin/sh
+# Bettbox-TProxy root daemon controller.
+# Installed to /data/adb/bettbox/bettbox-proxy.sh by the app (via su).
+# Subcommands: start | stop | restart | status | boot | check
+#
+# Architecture:
+#   TCP  -> iptables nat OUTPUT REDIRECT  -> redir-port  (9797)
+#   UDP  -> mangle OUTPUT MARK + policy route via lo + mangle PREROUTING
+#           TPROXY                        -> tproxy-port (9898)
+#   DNS  -> nat OUTPUT REDIRECT 53        -> mihomo dns listen (1053)
+# The mihomo daemon runs as root, detached from the app process, so
+# swiping the app away from recents does not stop the proxy.
+
+BASE=${BETTBOX_BASE:-/data/adb/bettbox}
+BIN=$BASE/mihomo
+CONF=$BASE/config.yaml
+PROXY_CONF=$BASE/proxy.conf
+PID_FILE=$BASE/run/mihomo.pid
+LOG_FILE=$BASE/logs/mihomo.log
+AUTOSTART_FLAG=$BASE/autostart
+STARTUP_LOG=$BASE/logs/startup.log
+
+# Defaults; overridden by proxy.conf (written by the app).
+REDIR_PORT=9797
+TPROXY_PORT=9898
+DNS_PORT=1053
+APP_UID=""
+BYPASS_UIDS=""
+ONLY_UIDS=""
+MIXED_PORT=7890
+ENABLE_IPV6=1
+ENABLE_UDP_TPROXY=1
+HAS_OWNER=1
+ROUTING_MARK=666
+TPROXY_MARK=1
+ROUTE_TABLE=100
+[ -f "$PROXY_CONF" ] && . "$PROXY_CONF"
+
+PRIVATE_V4="0.0.0.0/8 10.0.0.0/8 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4"
+PRIVATE_V6="::1/128 fe80::/10 fc00::/7 ff00::/8"
+
+ipt()  { iptables -w 5 "$@" 2>/dev/null; }
+ipt6() { ip6tables -w 5 "$@" 2>/dev/null; }
+
+log() { echo "[bettbox-proxy] $*"; }
+
+# Timestamped event log read by the dashboard "startup log" widget.
+event() {
+    mkdir -p "$BASE/logs" 2>/dev/null
+    if [ -f "$STARTUP_LOG" ]; then
+        size=$(wc -c < "$STARTUP_LOG" 2>/dev/null || echo 0)
+        if [ "$size" -gt 262144 ]; then
+            tail -c 65536 "$STARTUP_LOG" > "$STARTUP_LOG.tmp" 2>/dev/null && mv "$STARTUP_LOG.tmp" "$STARTUP_LOG"
+        fi
+    fi
+    echo "$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null) $*" >> "$STARTUP_LOG" 2>/dev/null
+}
+
+daemon_pid() {
+    [ -f "$PID_FILE" ] && cat "$PID_FILE" 2>/dev/null
+}
+
+daemon_alive() {
+    pid=$(daemon_pid)
+    [ -n "$pid" ] && [ -d "/proc/$pid" ] && grep -q mihomo "/proc/$pid/cmdline" 2>/dev/null
+}
+
+# ---------------------------------------------------------------- rules ---
+clear_rules() {
+    # IPv4
+    while ipt -t nat -C OUTPUT -j BETTBOX_NAT; do ipt -t nat -D OUTPUT -j BETTBOX_NAT; done
+    while ipt -t mangle -C OUTPUT -p udp -j BETTBOX_MANGLE; do ipt -t mangle -D OUTPUT -p udp -j BETTBOX_MANGLE; done
+    while ipt -t mangle -C PREROUTING -j BETTBOX_PRE; do ipt -t mangle -D PREROUTING -j BETTBOX_PRE; done
+    while ipt -t filter -C INPUT -j BETTBOX_IN; do ipt -t filter -D INPUT -j BETTBOX_IN; done
+    ipt -t filter -F BETTBOX_IN; ipt -t filter -X BETTBOX_IN
+    ipt -t nat -F BETTBOX_NAT;    ipt -t nat -X BETTBOX_NAT
+    ipt -t nat -F BETTBOX_NAT_P;  ipt -t nat -X BETTBOX_NAT_P
+    ipt -t mangle -F BETTBOX_MANGLE; ipt -t mangle -X BETTBOX_MANGLE
+    ipt -t mangle -F BETTBOX_MANGLE_P; ipt -t mangle -X BETTBOX_MANGLE_P
+    ipt -t mangle -F BETTBOX_PRE; ipt -t mangle -X BETTBOX_PRE
+    while ip rule del fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE 2>/dev/null; do :; done
+    ip route flush table $ROUTE_TABLE 2>/dev/null
+    # IPv6
+    while ipt6 -t nat -C OUTPUT -j BETTBOX_NAT6; do ipt6 -t nat -D OUTPUT -j BETTBOX_NAT6; done
+    while ipt6 -t mangle -C OUTPUT -p udp -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -p udp -j BETTBOX_MANGLE6; done
+    while ipt6 -t mangle -C PREROUTING -j BETTBOX_PRE6; do ipt6 -t mangle -D PREROUTING -j BETTBOX_PRE6; done
+    while ipt6 -t filter -C INPUT -j BETTBOX_IN6; do ipt6 -t filter -D INPUT -j BETTBOX_IN6; done
+    ipt6 -t filter -F BETTBOX_IN6; ipt6 -t filter -X BETTBOX_IN6
+    ipt6 -t nat -F BETTBOX_NAT6;    ipt6 -t nat -X BETTBOX_NAT6
+    ipt6 -t nat -F BETTBOX_NAT6_P;  ipt6 -t nat -X BETTBOX_NAT6_P
+    ipt6 -t mangle -F BETTBOX_MANGLE6; ipt6 -t mangle -X BETTBOX_MANGLE6
+    ipt6 -t mangle -F BETTBOX_MANGLE6_P; ipt6 -t mangle -X BETTBOX_MANGLE6_P
+    ipt6 -t mangle -F BETTBOX_PRE6; ipt6 -t mangle -X BETTBOX_PRE6
+    while ip -6 rule del fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE 2>/dev/null; do :; done
+    ip -6 route flush table $ROUTE_TABLE 2>/dev/null
+    return 0
+}
+
+# $1 = ipt|ipt6, $2 = chain, $3 = private cidrs
+add_bypass_rules() {
+    cmd=$1; chain=$2; cidrs=$3
+    # daemon's own outbound traffic (mihomo routing-mark)
+    $cmd -t nat -A $chain -m mark --mark $ROUTING_MARK -j RETURN || return 1
+    if [ "$HAS_OWNER" = "1" ] && [ -n "$APP_UID" ]; then
+        $cmd -t nat -A $chain -m owner --uid-owner "$APP_UID" -j RETURN || return 1
+    fi
+    if [ "$HAS_OWNER" = "1" ]; then
+        for uid in $BYPASS_UIDS; do
+            $cmd -t nat -A $chain -m owner --uid-owner "$uid" -j RETURN || return 1
+        done
+    fi
+    for cidr in $cidrs; do
+        $cmd -t nat -A $chain -d "$cidr" -j RETURN || return 1
+    done
+    return 0
+}
+
+apply_rules_v4() {
+    # policy routing for marked UDP -> lo -> PREROUTING TPROXY
+    ip rule add fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE pref 100 || return 1
+    ip route add local 0.0.0.0/0 dev lo table $ROUTE_TABLE || return 1
+    # TPROXY needs relaxed rp_filter
+    for f in /proc/sys/net/ipv4/conf/all/rp_filter /proc/sys/net/ipv4/conf/default/rp_filter /proc/sys/net/ipv4/conf/lo/rp_filter; do
+        [ -w "$f" ] && echo 0 > "$f" 2>/dev/null
+    done
+
+    ipt -t nat -N BETTBOX_NAT || return 1
+    ipt -t nat -N BETTBOX_NAT_P || return 1
+    add_bypass_rules ipt BETTBOX_NAT "$PRIVATE_V4" || return 1
+    ipt -t nat -A BETTBOX_NAT_P -p udp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
+    ipt -t nat -A BETTBOX_NAT_P -p tcp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
+    ipt -t nat -A BETTBOX_NAT_P -p tcp --dport 853 -j REJECT --reject-with tcp-reset || return 1
+    ipt -t nat -A BETTBOX_NAT_P -p tcp -j REDIRECT --to-ports $REDIR_PORT || return 1
+    if [ "$HAS_OWNER" = "1" ] && [ -n "$ONLY_UIDS" ]; then
+        for uid in $ONLY_UIDS; do
+            ipt -t nat -A BETTBOX_NAT -m owner --uid-owner "$uid" -j BETTBOX_NAT_P || return 1
+        done
+        ipt -t nat -A BETTBOX_NAT -j RETURN || return 1
+    else
+        ipt -t nat -A BETTBOX_NAT -j BETTBOX_NAT_P || return 1
+    fi
+    ipt -t nat -I OUTPUT 1 -j BETTBOX_NAT || return 1
+    # daemon binds dual-stack (allow-lan) for IPv6 redirect; keep LAN out
+    ipt -t filter -N BETTBOX_IN || return 1
+    ipt -t filter -A BETTBOX_IN -i lo -j RETURN || return 1
+    ipt -t filter -A BETTBOX_IN -p tcp -m multiport --dports $REDIR_PORT,$TPROXY_PORT,$DNS_PORT,$MIXED_PORT -j DROP || return 1
+    ipt -t filter -A BETTBOX_IN -p udp -m multiport --dports $TPROXY_PORT,$DNS_PORT,$MIXED_PORT -j DROP || return 1
+    ipt -t filter -I INPUT 1 -j BETTBOX_IN || return 1
+
+    [ "$ENABLE_UDP_TPROXY" = "1" ] || return 0
+    ipt -t mangle -N BETTBOX_MANGLE || return 1
+    ipt -t mangle -A BETTBOX_MANGLE -m mark --mark $ROUTING_MARK -j RETURN || return 1
+    if [ "$HAS_OWNER" = "1" ] && [ -n "$APP_UID" ]; then
+        ipt -t mangle -A BETTBOX_MANGLE -m owner --uid-owner "$APP_UID" -j RETURN || return 1
+    fi
+    if [ "$HAS_OWNER" = "1" ]; then
+        for uid in $BYPASS_UIDS; do
+            ipt -t mangle -A BETTBOX_MANGLE -m owner --uid-owner "$uid" -j RETURN || return 1
+        done
+    fi
+    for cidr in $PRIVATE_V4; do
+        ipt -t mangle -A BETTBOX_MANGLE -d "$cidr" -j RETURN || return 1
+    done
+    # DNS already handled by nat REDIRECT; do not mark it
+    # IMS/VoWiFi and mDNS stay direct (calls / LAN discovery)
+    ipt -t mangle -A BETTBOX_MANGLE -p udp -m multiport --dports 500,4500,5353 -j RETURN || return 1
+    ipt -t mangle -A BETTBOX_MANGLE -p udp --dport 53 -j RETURN || return 1
+    ipt -t mangle -N BETTBOX_MANGLE_P || return 1
+    ipt -t mangle -A BETTBOX_MANGLE_P -p udp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
+    if [ "$HAS_OWNER" = "1" ] && [ -n "$ONLY_UIDS" ]; then
+        for uid in $ONLY_UIDS; do
+            ipt -t mangle -A BETTBOX_MANGLE -m owner --uid-owner "$uid" -j BETTBOX_MANGLE_P || return 1
+        done
+        ipt -t mangle -A BETTBOX_MANGLE -j RETURN || return 1
+    else
+        ipt -t mangle -A BETTBOX_MANGLE -j BETTBOX_MANGLE_P || return 1
+    fi
+    ipt -t mangle -I OUTPUT 1 -p udp -j BETTBOX_MANGLE || return 1
+
+    ipt -t mangle -N BETTBOX_PRE || return 1
+    ipt -t mangle -A BETTBOX_PRE -p udp -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
+        -j TPROXY --on-port $TPROXY_PORT --on-ip 127.0.0.1 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK || return 1
+    ipt -t mangle -I PREROUTING 1 -j BETTBOX_PRE || return 1
+    return 0
+}
+
+apply_rules_v6() {
+    [ "$ENABLE_IPV6" = "1" ] || return 0
+    ip -6 rule add fwmark $TPROXY_MARK/$TPROXY_MARK table $ROUTE_TABLE pref 100 || return 1
+    ip -6 route add local ::/0 dev lo table $ROUTE_TABLE || return 1
+
+    ipt6 -t nat -N BETTBOX_NAT6 || return 1
+    ipt6 -t nat -N BETTBOX_NAT6_P || return 1
+    add_bypass_rules ipt6 BETTBOX_NAT6 "$PRIVATE_V6" || return 1
+    ipt6 -t nat -A BETTBOX_NAT6_P -p udp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
+    ipt6 -t nat -A BETTBOX_NAT6_P -p tcp --dport 53 -j REDIRECT --to-ports $DNS_PORT || return 1
+    ipt6 -t nat -A BETTBOX_NAT6_P -p tcp --dport 853 -j REJECT --reject-with tcp-reset || return 1
+    ipt6 -t nat -A BETTBOX_NAT6_P -p tcp -j REDIRECT --to-ports $REDIR_PORT || return 1
+    if [ "$HAS_OWNER" = "1" ] && [ -n "$ONLY_UIDS" ]; then
+        for uid in $ONLY_UIDS; do
+            ipt6 -t nat -A BETTBOX_NAT6 -m owner --uid-owner "$uid" -j BETTBOX_NAT6_P || return 1
+        done
+        ipt6 -t nat -A BETTBOX_NAT6 -j RETURN || return 1
+    else
+        ipt6 -t nat -A BETTBOX_NAT6 -j BETTBOX_NAT6_P || return 1
+    fi
+    ipt6 -t nat -I OUTPUT 1 -j BETTBOX_NAT6 || return 1
+    ipt6 -t filter -N BETTBOX_IN6 || return 1
+    ipt6 -t filter -A BETTBOX_IN6 -i lo -j RETURN || return 1
+    ipt6 -t filter -A BETTBOX_IN6 -p tcp -m multiport --dports $REDIR_PORT,$TPROXY_PORT,$DNS_PORT,$MIXED_PORT -j DROP || return 1
+    ipt6 -t filter -A BETTBOX_IN6 -p udp -m multiport --dports $TPROXY_PORT,$DNS_PORT,$MIXED_PORT -j DROP || return 1
+    ipt6 -t filter -I INPUT 1 -j BETTBOX_IN6 || return 1
+
+    [ "$ENABLE_UDP_TPROXY" = "1" ] || return 0
+    ipt6 -t mangle -N BETTBOX_MANGLE6 || return 1
+    ipt6 -t mangle -A BETTBOX_MANGLE6 -m mark --mark $ROUTING_MARK -j RETURN || return 1
+    if [ "$HAS_OWNER" = "1" ] && [ -n "$APP_UID" ]; then
+        ipt6 -t mangle -A BETTBOX_MANGLE6 -m owner --uid-owner "$APP_UID" -j RETURN || return 1
+    fi
+    if [ "$HAS_OWNER" = "1" ]; then
+        for uid in $BYPASS_UIDS; do
+            ipt6 -t mangle -A BETTBOX_MANGLE6 -m owner --uid-owner "$uid" -j RETURN || return 1
+        done
+    fi
+    for cidr in $PRIVATE_V6; do
+        ipt6 -t mangle -A BETTBOX_MANGLE6 -d "$cidr" -j RETURN || return 1
+    done
+    # IMS/VoWiFi and mDNS stay direct (calls / LAN discovery)
+    ipt6 -t mangle -A BETTBOX_MANGLE6 -p udp -m multiport --dports 500,4500,5353 -j RETURN || return 1
+    ipt6 -t mangle -A BETTBOX_MANGLE6 -p udp --dport 53 -j RETURN || return 1
+    ipt6 -t mangle -N BETTBOX_MANGLE6_P || return 1
+    ipt6 -t mangle -A BETTBOX_MANGLE6_P -p udp -j MARK --set-xmark $TPROXY_MARK/$TPROXY_MARK || return 1
+    if [ "$HAS_OWNER" = "1" ] && [ -n "$ONLY_UIDS" ]; then
+        for uid in $ONLY_UIDS; do
+            ipt6 -t mangle -A BETTBOX_MANGLE6 -m owner --uid-owner "$uid" -j BETTBOX_MANGLE6_P || return 1
+        done
+        ipt6 -t mangle -A BETTBOX_MANGLE6 -j RETURN || return 1
+    else
+        ipt6 -t mangle -A BETTBOX_MANGLE6 -j BETTBOX_MANGLE6_P || return 1
+    fi
+    ipt6 -t mangle -I OUTPUT 1 -p udp -j BETTBOX_MANGLE6 || return 1
+
+    ipt6 -t mangle -N BETTBOX_PRE6 || return 1
+    ipt6 -t mangle -A BETTBOX_PRE6 -p udp -m mark --mark $TPROXY_MARK/$TPROXY_MARK \
+        -j TPROXY --on-port $TPROXY_PORT --on-ip ::1 --tproxy-mark $TPROXY_MARK/$TPROXY_MARK || return 1
+    ipt6 -t mangle -I PREROUTING 1 -j BETTBOX_PRE6 || return 1
+    return 0
+}
+
+rules_present() {
+    ipt -t nat -C OUTPUT -j BETTBOX_NAT || return 1
+    [ "$ENABLE_UDP_TPROXY" = "1" ] || return 0
+    ipt -t mangle -C PREROUTING -j BETTBOX_PRE
+}
+
+# -------------------------------------------------------------- daemon ---
+start_daemon() {
+    mkdir -p "$BASE/run" "$BASE/logs"
+    if daemon_alive; then
+        log "daemon already running pid=$(daemon_pid)"
+        return 0
+    fi
+    [ -x "$BIN" ] || { log "ERROR: $BIN missing or not executable"; return 1; }
+    [ -f "$CONF" ] || { log "ERROR: $CONF missing"; return 1; }
+    if ! "$BIN" -t -d "$BASE" -f "$CONF" > "$BASE/run/config-test.log" 2>&1; then
+        log "ERROR: config test failed, see $BASE/run/config-test.log"
+        return 1
+    fi
+    # Port precheck: refuse to fight another process for our ports.
+    for port in $REDIR_PORT $TPROXY_PORT $DNS_PORT; do
+        hex=$(printf '%04X' $port)
+        if grep -qiE ":$hex [0-9A-F]+:[0-9A-F]+ 0A" /proc/net/tcp /proc/net/tcp6 2>/dev/null \
+            || grep -qi ":$hex " /proc/net/udp /proc/net/udp6 2>/dev/null; then
+            log "ERROR: port $port already in use by another process"
+            return 1
+        fi
+    done
+    rotate_log
+    # Detach fully from the app process group so recents-swipe / app kill
+    # cannot take the daemon down with it.
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$BIN" -d "$BASE" -f "$CONF" >> "$LOG_FILE" 2>&1 < /dev/null &
+    else
+        nohup "$BIN" -d "$BASE" -f "$CONF" >> "$LOG_FILE" 2>&1 < /dev/null &
+    fi
+    echo $! > "$PID_FILE"
+    i=0
+    while [ $i -lt 50 ]; do
+        daemon_alive || { log "ERROR: daemon exited early, see $LOG_FILE"; return 1; }
+        # redir/tproxy listeners up? /proc/net/tcp{,6} state 0A = LISTEN
+        if grep -qi ":$(printf '%04X' $REDIR_PORT) " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then
+            log "daemon started pid=$(daemon_pid)"
+            return 0
+        fi
+        i=$((i + 1)); sleep 0.2 2>/dev/null || sleep 1
+    done
+    log "ERROR: daemon did not open redir port $REDIR_PORT in time"
+    return 1
+}
+
+stop_daemon() {
+    pid=$(daemon_pid)
+    if [ -n "$pid" ] && [ -d "/proc/$pid" ]; then
+        kill "$pid" 2>/dev/null
+        i=0
+        while [ -d "/proc/$pid" ] && [ $i -lt 25 ]; do i=$((i + 1)); sleep 0.2 2>/dev/null || sleep 1; done
+        [ -d "/proc/$pid" ] && kill -9 "$pid" 2>/dev/null
+    fi
+    # sweep any stray daemon from this base dir
+    for p in $(ls /proc 2>/dev/null | grep -E '^[0-9]+$'); do
+        if grep -q "$BIN" "/proc/$p/cmdline" 2>/dev/null; then kill "$p" 2>/dev/null; fi
+    done
+    rm -f "$PID_FILE"
+    return 0
+}
+
+# ---------------------------------------------------------------- cmds ---
+start_watchdog() {
+    mkdir -p "$BASE/run"
+    touch "$BASE/run/desired"
+    wpid=$(cat "$BASE/run/watchdog.pid" 2>/dev/null)
+    if [ -n "$wpid" ] && [ -d "/proc/$wpid" ]; then return 0; fi
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$0" watchdog >> "$BASE/run/watchdog.log" 2>&1 < /dev/null &
+    else
+        nohup "$0" watchdog >> "$BASE/run/watchdog.log" 2>&1 < /dev/null &
+    fi
+    echo $! > "$BASE/run/watchdog.pid"
+}
+
+rotate_log() {
+    for f in "$LOG_FILE" "$BASE/run/watchdog.log" "$BASE/run/boot.log"; do
+        if [ -f "$f" ]; then
+            size=$(wc -c < "$f" 2>/dev/null || echo 0)
+            if [ "$size" -gt 5242880 ]; then
+                tail -c 1048576 "$f" > "$f.tmp" 2>/dev/null && mv "$f.tmp" "$f"
+            fi
+        fi
+    done
+}
+
+cmd_watchdog() {
+    # Crash recovery: while the user wants the proxy on, keep daemon+rules up.
+    while [ -f "$BASE/run/desired" ]; do
+        rotate_log
+        sleep 10
+        [ -f "$BASE/run/desired" ] || break
+        if ! daemon_alive || ! rules_present; then
+            event "watchdog: daemon/rules down, restarting"
+            log "watchdog: daemon/rules down, restarting"
+            clear_rules
+            if start_daemon && apply_rules_v4; then
+                apply_rules_v6 || log "watchdog: IPv6 rules failed"
+            else
+                log "watchdog: restart failed, retry in 10s"
+                clear_rules
+            fi
+        fi
+    done
+}
+
+cmd_start() {
+    event "start requested (kernel $(cat $BASE/mihomo-version.txt 2>/dev/null))"
+    if daemon_alive && rules_present; then
+        event "already running pid=$(daemon_pid)"
+        start_watchdog
+        log "already running pid=$(daemon_pid)"
+        echo "RUNNING $(daemon_pid)"
+        return 0
+    fi
+    clear_rules
+    start_daemon || { event "FAILED: daemon start failed (see logs/mihomo.log)"; clear_rules; return 1; }
+    if ! apply_rules_v4; then
+        event "FAILED: applying IPv4 rules failed, rolled back"
+        log "ERROR: applying IPv4 rules failed, rolling back"
+        clear_rules; stop_daemon
+        return 1
+    fi
+    if ! apply_rules_v6; then
+        # IPv6 is best-effort: keep IPv4 proxying, warn loudly about leak.
+        event "WARN: IPv6 rules failed, IPv6 may leak direct"
+        log "WARN: IPv6 rules failed (kernel ip6tables/nat66/TPROXY?), IPv6 traffic may leak direct"
+        # remove any partial v6 chains
+        while ipt6 -t nat -C OUTPUT -j BETTBOX_NAT6; do ipt6 -t nat -D OUTPUT -j BETTBOX_NAT6; done
+        while ipt6 -t mangle -C OUTPUT -p udp -j BETTBOX_MANGLE6; do ipt6 -t mangle -D OUTPUT -p udp -j BETTBOX_MANGLE6; done
+        while ipt6 -t mangle -C PREROUTING -j BETTBOX_PRE6; do ipt6 -t mangle -D PREROUTING -j BETTBOX_PRE6; done
+        while ipt6 -t filter -C INPUT -j BETTBOX_IN6; do ipt6 -t filter -D INPUT -j BETTBOX_IN6; done
+        ipt6 -t filter -F BETTBOX_IN6; ipt6 -t filter -X BETTBOX_IN6
+        ipt6 -t nat -F BETTBOX_NAT6; ipt6 -t nat -X BETTBOX_NAT6
+        ipt6 -t nat -F BETTBOX_NAT6_P; ipt6 -t nat -X BETTBOX_NAT6_P
+        ipt6 -t mangle -F BETTBOX_MANGLE6; ipt6 -t mangle -X BETTBOX_MANGLE6
+        ipt6 -t mangle -F BETTBOX_MANGLE6_P; ipt6 -t mangle -X BETTBOX_MANGLE6_P
+        ipt6 -t mangle -F BETTBOX_PRE6; ipt6 -t mangle -X BETTBOX_PRE6
+    fi
+    start_watchdog
+    event "rules applied: TCP->$REDIR_PORT UDP-TPROXY->$TPROXY_PORT DNS->$DNS_PORT pid=$(daemon_pid)"
+    log "transparent proxy up: tcp->$REDIR_PORT udp-tproxy->$TPROXY_PORT dns->$DNS_PORT"
+    echo "RUNNING $(daemon_pid)"
+    return 0
+}
+
+cmd_stop() {
+    event "stop requested"
+    rm -f "$BASE/run/desired"
+    wpid=$(cat "$BASE/run/watchdog.pid" 2>/dev/null)
+    [ -n "$wpid" ] && kill "$wpid" 2>/dev/null
+    rm -f "$BASE/run/watchdog.pid"
+    clear_rules
+    stop_daemon
+    event "stopped, rules cleared"
+    log "stopped, rules cleared"
+    echo "STOPPED"
+    return 0
+}
+
+cmd_status() {
+    if daemon_alive && rules_present; then
+        echo "RUNNING $(daemon_pid)"
+    elif daemon_alive; then
+        echo "DAEMON_ONLY $(daemon_pid)"
+    else
+        echo "STOPPED"
+    fi
+    return 0
+}
+
+cmd_boot() {
+    # Called from /data/adb/service.d/bettbox.sh (late_start service).
+    event "boot autostart triggered (service.d)"
+    [ -f "$AUTOSTART_FLAG" ] || { event "autostart flag off, skip"; log "autostart flag off, skip"; return 0; }
+    # wait for boot completed (max ~120s)
+    i=0
+    while [ "$(getprop sys.boot_completed 2>/dev/null)" != "1" ] && [ $i -lt 60 ]; do
+        i=$((i + 1)); sleep 2
+    done
+    # wait for a default route / network (max ~60s), best-effort
+    i=0
+    while [ $i -lt 30 ]; do
+        ip route show default 2>/dev/null | grep -q . && break
+        ip -6 route show default 2>/dev/null | grep -q . && break
+        i=$((i + 1)); sleep 2
+    done
+    sleep 2
+    cmd_start
+}
+
+cmd_check() {
+    echo "uid=$(id -u)"
+    echo "iptables=$(command -v iptables || echo missing)"
+    echo "ip6tables=$(command -v ip6tables || echo missing)"
+    ipt -t mangle -N BETTBOX_PROBE && echo "mangle=ok" || echo "mangle=fail"
+    # TPROXY target is only valid on PREROUTING, probe there with a
+    # mark that never matches real traffic, then remove it again.
+    if ipt -t mangle -I PREROUTING 1 -p udp -m mark --mark 0x7fffffff/0x7fffffff \
+        -j TPROXY --on-port 1 --on-ip 127.0.0.1 --tproxy-mark 1/1; then
+        echo "tproxy=ok"
+        ipt -t mangle -D PREROUTING -p udp -m mark --mark 0x7fffffff/0x7fffffff \
+            -j TPROXY --on-port 1 --on-ip 127.0.0.1 --tproxy-mark 1/1
+    else
+        echo "tproxy=fail"
+    fi
+    if [ -n "$APP_UID" ] && ipt -t mangle -A BETTBOX_PROBE -m owner --uid-owner "$APP_UID" -j RETURN; then
+        echo "xt_owner=ok"
+    else
+        echo "xt_owner=unknown-or-fail"
+    fi
+    ipt -t mangle -F BETTBOX_PROBE; ipt -t mangle -X BETTBOX_PROBE
+    if ipt6 -t nat -N BETTBOX_PROBE6; then echo "ip6_nat=ok"; ipt6 -t nat -X BETTBOX_PROBE6; else echo "ip6_nat=fail"; fi
+    [ -x "$BIN" ] && "$BIN" -v 2>/dev/null | head -1
+    return 0
+}
+
+case "$1" in
+    start)   cmd_start ;;
+    stop)    cmd_stop ;;
+    restart) cmd_stop; cmd_start ;;
+    status)  cmd_status ;;
+    boot)    cmd_boot ;;
+    check)   cmd_check ;;
+    watchdog) cmd_watchdog ;;
+    *) echo "usage: $0 {start|stop|restart|status|boot|check}" >&2; exit 2 ;;
+esac

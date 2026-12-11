@@ -1,0 +1,342 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+
+import 'package:bett_box/common/system.dart';
+import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+/// Root transparent-proxy mode (Bettbox-TProxy), Android only.
+///
+/// When enabled, starting the proxy launches a root mihomo daemon from
+/// /data/adb/bettbox instead of the VpnService TUN, so it keeps running
+/// after the app is swiped away from recents. Ports are the user's:
+/// redir-port 9797 (TCP), tproxy-port 9898 (UDP), DNS hijack to 1053.
+class RootProxy {
+  RootProxy._();
+
+  static const redirPort = 9797;
+  static const tproxyPort = 9898;
+  static const dnsPort = 1053;
+  static const controllerPort = 9090;
+  static const routingMark = 666;
+
+  static const _enabledKey = 'root_proxy_enabled';
+  static const _autostartKey = 'root_proxy_autostart';
+  static const _kernelAutoUpdateKey = 'kernel_auto_update';
+  static const _kernelLastCheckKey = 'kernel_last_auto_check';
+  static const _secretKey = 'root_proxy_secret';
+
+  static const _channel = MethodChannel('service');
+
+  static bool get supported => system.isAndroid;
+
+  static Future<SharedPreferences> get _prefs =>
+      SharedPreferences.getInstance();
+
+  static Future<bool> get enabled async =>
+      supported && ((await _prefs).getBool(_enabledKey) ?? false);
+
+  static Future<void> setEnabled(bool value) async =>
+      (await _prefs).setBool(_enabledKey, value);
+
+  static Future<bool> get autostart async =>
+      (await _prefs).getBool(_autostartKey) ?? false;
+
+  static Future<void> setAutostartPref(bool value) async =>
+      (await _prefs).setBool(_autostartKey, value);
+
+  static Future<bool> get kernelAutoUpdate async =>
+      (await _prefs).getBool(_kernelAutoUpdateKey) ?? false;
+
+  static Future<void> setKernelAutoUpdate(bool value) async =>
+      (await _prefs).setBool(_kernelAutoUpdateKey, value);
+
+  /// External-controller secret for the daemon (loopback only). Generated
+  /// once and persisted; never leaves the device.
+  static Future<String> get secret async {
+    final prefs = await _prefs;
+    var value = prefs.getString(_secretKey);
+    if (value == null || value.isEmpty) {
+      final random = Random.secure();
+      value = List.generate(
+        24,
+        (_) => 'abcdefghijklmnopqrstuvwxyz0123456789'[random.nextInt(36)],
+      ).join();
+      await prefs.setString(_secretKey, value);
+    }
+    return value;
+  }
+
+  static Future<Map<String, dynamic>> _invoke(
+    String method,
+    Map<String, dynamic> args,
+  ) async {
+    final res = await _channel.invokeMapMethod<String, dynamic>(method, args);
+    return res ?? {};
+  }
+
+  static Future<({bool ok, String message})> start({
+    required String configYaml,
+    required int mixedPort,
+    required List<String> bypassPackages,
+    required List<String> onlyPackages,
+    required bool enableIpv6,
+    required String homeDir,
+  }) async {
+    final res = await _invoke('rootProxyStart', {
+      'config': configYaml,
+      'mixedPort': mixedPort,
+      'bypassPackages': bypassPackages,
+      'onlyPackages': onlyPackages,
+      'enableIpv6': enableIpv6,
+      'homeDir': homeDir,
+    });
+    return (ok: res['ok'] == true, message: res['message']?.toString() ?? '');
+  }
+
+  static Future<({bool ok, String message})> reload({
+    required String configYaml,
+    required int mixedPort,
+    required List<String> bypassPackages,
+    required List<String> onlyPackages,
+    required bool enableIpv6,
+    required String homeDir,
+  }) async {
+    final res = await _invoke('rootProxyReload', {
+      'config': configYaml,
+      'mixedPort': mixedPort,
+      'bypassPackages': bypassPackages,
+      'onlyPackages': onlyPackages,
+      'enableIpv6': enableIpv6,
+      'homeDir': homeDir,
+      'secret': await secret,
+    });
+    return (ok: res['ok'] == true, message: res['message']?.toString() ?? '');
+  }
+
+  static Future<({bool ok, String message})> stop() async {
+    final res = await _invoke('rootProxyStop', {});
+    return (ok: res['ok'] == true, message: res['message']?.toString() ?? '');
+  }
+
+  /// "RUNNING <pid>" | "DAEMON_ONLY <pid>" | "STOPPED"
+  static Future<String> status() async {
+    if (!supported) return 'STOPPED';
+    try {
+      final res = await _invoke('rootProxyStatus', {});
+      return res['status']?.toString() ?? 'STOPPED';
+    } catch (_) {
+      return 'STOPPED';
+    }
+  }
+
+  static Future<bool> get isRunning async =>
+      (await status()).startsWith('RUNNING');
+
+  static Future<String> checkKernelSupport() async {
+    final res = await _invoke('rootProxyCheck', {});
+    return res['report']?.toString() ?? '';
+  }
+
+  static Future<({bool ok, String message})> setAutostart(
+    bool enabled, {
+    String? configYaml,
+    required int mixedPort,
+    required List<String> bypassPackages,
+    required List<String> onlyPackages,
+    required bool enableIpv6,
+    required String homeDir,
+  }) async {
+    final res = await _invoke('rootProxySetAutostart', {
+      'enabled': enabled,
+      'config': configYaml,
+      'mixedPort': mixedPort,
+      'bypassPackages': bypassPackages,
+      'onlyPackages': onlyPackages,
+      'enableIpv6': enableIpv6,
+      'homeDir': homeDir,
+    });
+    final ok = res['ok'] == true;
+    if (ok) await setAutostartPref(enabled);
+    return (ok: ok, message: res['message']?.toString() ?? '');
+  }
+
+  static Future<bool> getAutostart() async {
+    try {
+      final res = await _invoke('rootProxyGetAutostart', {});
+      return res['enabled'] == true;
+    } catch (_) {
+      return autostart;
+    }
+  }
+
+  static Future<({bool ok, String message})> cleanupAll() async {
+    final res = await _invoke('rootProxyCleanup', {});
+    final ok = res['ok'] == true;
+    if (ok) {
+      await setAutostartPref(false);
+      await setEnabled(false);
+    }
+    return (ok: ok, message: res['message']?.toString() ?? '');
+  }
+
+  static Future<String> startupLog({int lines = 200}) async {
+    if (!supported) return '';
+    try {
+      final res = await _invoke('rootProxyStartupLog', {'lines': lines});
+      return res['log']?.toString() ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static Future<bool> clearStartupLog() async {
+    try {
+      final res = await _invoke('rootProxyClearStartupLog', {});
+      return res['ok'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// source: 'mihomo' (daemon output) or 'startup' (event log).
+  static Future<String> readLog(String source, {int lines = 500}) async {
+    if (!supported) return '';
+    try {
+      final res = await _invoke('rootProxyReadLog', {
+        'source': source,
+        'lines': lines,
+      });
+      return res['log']?.toString() ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  static Future<bool> clearLog(String source) async {
+    try {
+      final res = await _invoke('rootProxyClearLog', {'source': source});
+      return res['ok'] == true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  // ------------------------------------------------------ kernel update --
+  static Future<String> kernelCurrentVersion() async {
+    final res = await _invoke('kernelCurrentVersion', {});
+    return res['version']?.toString() ?? '';
+  }
+
+  static Future<
+    ({bool ok, String current, String latest, bool hasUpdate, String message})
+  >
+  kernelCheckUpdate(int mixedPort) async {
+    final res = await _invoke('kernelCheckUpdate', {'mixedPort': mixedPort});
+    return (
+      ok: res['ok'] == true,
+      current: res['current']?.toString() ?? '',
+      latest: res['latest']?.toString() ?? '',
+      hasUpdate: res['hasUpdate'] == true,
+      message: res['message']?.toString() ?? '',
+    );
+  }
+
+  static Future<({bool ok, String message, String version})> kernelUpdate(
+    int mixedPort,
+  ) async {
+    final res = await _invoke('kernelUpdate', {'mixedPort': mixedPort});
+    return (
+      ok: res['ok'] == true,
+      message: res['message']?.toString() ?? '',
+      version: res['version']?.toString() ?? '',
+    );
+  }
+
+  /// Auto-update: at most once per day, only when the toggle is on.
+  /// Returns a user-facing message when an update was installed/failed,
+  /// or null when nothing was done.
+  static Future<String?> maybeAutoUpdateKernel(int mixedPort) async {
+    if (!supported || !await kernelAutoUpdate) return null;
+    final prefs = await _prefs;
+    final last = prefs.getInt(_kernelLastCheckKey) ?? 0;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (now - last < const Duration(hours: 24).inMilliseconds) return null;
+    await prefs.setInt(_kernelLastCheckKey, now);
+    final check = await kernelCheckUpdate(mixedPort);
+    if (!check.ok || !check.hasUpdate) return null;
+    final res = await kernelUpdate(mixedPort);
+    return res.ok
+        ? 'Mihomo 内核已自动更新：${res.message}'
+        : 'Mihomo 内核自动更新失败：${res.message}';
+  }
+
+  // ------------------------------------------- daemon controller API ----
+  static Future<HttpClientResponse?> _controller(
+    String method,
+    String path, {
+    Object? body,
+  }) async {
+    try {
+      final client = HttpClient()
+        ..connectionTimeout = const Duration(seconds: 3)
+        ..findProxy = (_) => 'DIRECT';
+      final request = await client.openUrl(
+        method,
+        Uri.parse('http://127.0.0.1:$controllerPort$path'),
+      );
+      request.headers.set(
+        HttpHeaders.authorizationHeader,
+        'Bearer ${await secret}',
+      );
+      if (body != null) {
+        request.headers.contentType = ContentType.json;
+        request.write(json.encode(body));
+      }
+      final response = await request.close();
+      client.close();
+      return response;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Daemon liveness via external-controller (in addition to pid/rules).
+  static Future<bool> controllerAlive() async {
+    final res = await _controller('GET', '/version');
+    if (res == null) return false;
+    await res.drain<void>();
+    return res.statusCode == 200;
+  }
+
+  /// Switch a proxy group in the running daemon (node selection also
+  /// persists via profile.store-selected in the daemon home).
+  static Future<bool> changeProxy(String group, String name) async {
+    final res = await _controller(
+      'PUT',
+      '/proxies/${Uri.encodeComponent(group)}',
+      body: {'name': name},
+    );
+    if (res == null) return false;
+    await res.drain<void>();
+    return res.statusCode >= 200 && res.statusCode < 300;
+  }
+
+  /// One traffic sample from the daemon: (up, down) bytes/sec.
+  static Future<({int up, int down})?> trafficSample() async {
+    final res = await _controller('GET', '/traffic');
+    if (res == null || res.statusCode != 200) return null;
+    final line = await res
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .first
+        .timeout(const Duration(seconds: 3), onTimeout: () => '');
+    if (line.isEmpty) return null;
+    final map = json.decode(line) as Map<String, dynamic>;
+    return (
+      up: (map['up'] as num?)?.toInt() ?? 0,
+      down: (map['down'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
