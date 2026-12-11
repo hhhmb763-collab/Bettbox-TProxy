@@ -380,7 +380,9 @@ cmd_start() {
         return 0
     fi
     clear_rules
+    echo "STAGE:startingDaemon"
     start_daemon || { event "FAILED: daemon start failed (see logs/mihomo.log)"; clear_rules; return 1; }
+    echo "STAGE:applyingRules"
     if ! apply_rules_v4; then
         event "FAILED: applying IPv4 rules failed, rolled back"
         log "ERROR: applying IPv4 rules failed, rolling back"

@@ -10,6 +10,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_spinkit/flutter_spinkit.dart';
 import 'package:bett_box/views/profiles/add_profile.dart';
 import 'package:bett_box/enum/enum.dart';
+import 'package:bett_box/plugins/root_proxy.dart';
 import 'package:intl/intl.dart' show Intl;
 
 import 'tile.dart';
@@ -128,7 +129,40 @@ class _StartButtonState extends ConsumerState<StartButton> {
       );
     }
     if (!state.isInit || _isDisabled || isRestarting) {
-      return SpinKitThreeBounce(color: colorScheme.primary, size: 16);
+      return ValueListenableBuilder<RootProxyProgress?>(
+        valueListenable: RootProxy.progress,
+        builder: (_, progress, _) {
+          if (progress == null || !progress.isActive) {
+            return SpinKitThreeBounce(color: colorScheme.primary, size: 16);
+          }
+          final zh = Localizations.localeOf(context).languageCode == 'zh';
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  value: progress.stage == 'downloadingCore' &&
+                          progress.percent >= 0
+                      ? progress.percent / 100
+                      : null,
+                ),
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  progress.label(zh),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: textStyle,
+                ),
+              ),
+            ],
+          );
+        },
+      );
     }
     if (!state.hasProfile) {
       return Text(
@@ -407,18 +441,50 @@ class _StartButtonState extends ConsumerState<StartButton> {
     }
 
     if (!state.isInit || isDisabled || isRestarting) {
-      return Container(
-        padding: const EdgeInsets.all(2),
-        child: Center(
-          child: OverflowBox(
-            maxWidth: 30,
-            maxHeight: 16,
-            child: SpinKitThreeBounce(
-              color: context.colorScheme.primary,
-              size: 16,
-            ),
-          ),
-        ),
+      return ValueListenableBuilder<RootProxyProgress?>(
+        valueListenable: RootProxy.progress,
+        builder: (_, progress, _) {
+          if (progress == null || !progress.isActive) {
+            return Container(
+              padding: const EdgeInsets.all(2),
+              child: Center(
+                child: OverflowBox(
+                  maxWidth: 30,
+                  maxHeight: 16,
+                  child: SpinKitThreeBounce(
+                    color: context.colorScheme.primary,
+                    size: 16,
+                  ),
+                ),
+              ),
+            );
+          }
+          final zh = Localizations.localeOf(context).languageCode == 'zh';
+          return Row(
+            children: [
+              SizedBox(
+                width: 14,
+                height: 14,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  value: progress.stage == 'downloadingCore' &&
+                          progress.percent >= 0
+                      ? progress.percent / 100
+                      : null,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  progress.label(zh),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: context.textTheme.bodyMedium?.toLight.adjustSize(1),
+                ),
+              ),
+            ],
+          );
+        },
       );
     }
 

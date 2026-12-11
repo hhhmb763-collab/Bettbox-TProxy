@@ -2247,6 +2247,23 @@ class AppController {
         } else {
           commonPrint.warn(message, module: 'VPN');
         }
+      } else if (method == 'rootProxyProgress') {
+        final previous = RootProxy.progress.value?.stage;
+        RootProxy.onProgressEvent(arguments);
+        final current = RootProxy.progress.value;
+        // Global reminder on stage transitions that need user attention
+        // or explain a wait (root grant dialog, core download). Percent
+        // updates only refresh the start button, no notifier spam.
+        if (current != null &&
+            current.stage != previous &&
+            (current.stage == 'requestingRoot' ||
+                current.stage == 'downloadingCore')) {
+          final context = globalState.navigatorKey.currentContext;
+          final zh =
+              context != null &&
+              Localizations.localeOf(context).languageCode == 'zh';
+          globalState.showNotifier(current.label(zh));
+        }
       } else if (method == 'vpnStartFailed') {
         globalState.showNotifier('Failed, Please try again later');
         await updateStatus(false);

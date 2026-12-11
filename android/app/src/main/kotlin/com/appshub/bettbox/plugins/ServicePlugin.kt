@@ -44,6 +44,20 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
         }
 
         fun notifyNetworkChanged() = notify("networkChanged")
+
+        /** Forward root-proxy start/download stage events to Dart. */
+        fun notifyRootProxyProgress(progress: RootProxyManager.Progress) {
+            notify(
+                "rootProxyProgress",
+                mapOf(
+                    "stage" to progress.stage,
+                    "percent" to progress.percent,
+                    "downloaded" to progress.downloaded,
+                    "total" to progress.total,
+                    "message" to progress.message,
+                ),
+            )
+        }
         fun notifyVpnStartFailed() = notify("vpnStartFailed")
         fun notifyScreenStateChanged(isOn: Boolean) = notify("screenStateChanged", isOn)
         fun notifyRunStateChanged(state: RunState) {
@@ -61,6 +75,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             setMethodCallHandler(this@ServicePlugin)
         }
         activeChannels.add(channel)
+        RootProxyManager.progressListener = { notifyRootProxyProgress(it) }
     }
 
     override fun onDetachedFromEngine(binding: FlutterPlugin.FlutterPluginBinding) {
@@ -138,12 +153,17 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     onlyMode = call.argument<Boolean>("onlyMode") ?: false,
                     enableIpv6 = call.argument<Boolean>("enableIpv6") ?: true,
                 )
-                val r = RootProxyManager.start(call.argument<String>("config") ?: "", conf, call.argument<String>("homeDir"))
-                mapOf("ok" to r.ok, "message" to r.message)
+                val r = RootProxyManager.start(
+                    call.argument<String>("config") ?: "",
+                    conf,
+                    call.argument<String>("homeDir"),
+                    call.argument<Int>("mixedPort") ?: 7890,
+                )
+                mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
             }
             "rootProxyStop" -> rootProxyAsync(result) {
                 val r = RootProxyManager.stop()
-                mapOf("ok" to r.ok, "message" to r.message)
+                mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
             }
             "rootProxyStatus" -> rootProxyAsync(result) {
                 mapOf("status" to RootProxyManager.status())
@@ -172,7 +192,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     conf,
                     call.argument<String>("homeDir"),
                 )
-                mapOf("ok" to r.ok, "message" to r.message)
+                mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
             }
             "rootProxyReload" -> rootProxyAsync(result) {
                 val bypass = RootProxyManager.uidsForPackages(
@@ -194,14 +214,14 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                     call.argument<String>("homeDir"),
                     call.argument<String>("secret") ?: "",
                 )
-                mapOf("ok" to r.ok, "message" to r.message)
+                mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
             }
             "rootProxyStartupLog" -> rootProxyAsync(result) {
                 mapOf("log" to RootProxyManager.readStartupLog(call.argument<Int>("lines") ?: 200))
             }
             "rootProxyClearStartupLog" -> rootProxyAsync(result) {
                 val r = RootProxyManager.clearStartupLog()
-                mapOf("ok" to r.ok, "message" to r.message)
+                mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
             }
             "rootProxyReadLog" -> rootProxyAsync(result) {
                 mapOf(
@@ -213,11 +233,11 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
             "rootProxyClearLog" -> rootProxyAsync(result) {
                 val r = RootProxyManager.clearLog(call.argument<String>("source") ?: "mihomo")
-                mapOf("ok" to r.ok, "message" to r.message)
+                mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
             }
             "rootProxyCleanup" -> rootProxyAsync(result) {
                 val r = RootProxyManager.cleanupAll()
-                mapOf("ok" to r.ok, "message" to r.message)
+                mapOf("ok" to r.ok, "message" to r.message, "code" to r.code)
             }
             "rootProxyGetAutostart" -> rootProxyAsync(result) {
                 mapOf("enabled" to RootProxyManager.getAutostart())
@@ -244,6 +264,7 @@ class ServicePlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
                 mapOf(
                     "ok" to r.ok,
                     "message" to r.message,
+                    "code" to r.code,
                     "version" to RootProxyManager.currentKernelVersion(),
                 )
             }

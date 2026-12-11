@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:bett_box/common/system.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -12,8 +13,72 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// /data/adb/bettbox instead of the VpnService TUN, so it keeps running
 /// after the app is swiped away from recents. Ports are the user's:
 /// redir-port 9797 (TCP), tproxy-port 9898 (UDP), DNS hijack to 1053.
+/// One start/download stage event from the native side.
+class RootProxyProgress {
+  final String stage;
+  final int percent;
+  final int downloaded;
+  final int total;
+  final String message;
+
+  const RootProxyProgress({
+    required this.stage,
+    this.percent = -1,
+    this.downloaded = -1,
+    this.total = -1,
+    this.message = '',
+  });
+
+  bool get isActive => stage != 'done' && stage != 'failed';
+
+  String label(bool zh) {
+    String t(String zhText, String enText) => zh ? zhText : enText;
+    final size = downloaded > 0
+        ? ' ${(downloaded / 1048576).toStringAsFixed(1)}'
+              '${total > 0 ? '/${(total / 1048576).toStringAsFixed(1)}' : ''} MB'
+        : '';
+    final pct = percent >= 0 ? ' $percent%' : '';
+    return switch (stage) {
+      'requestingRoot' => t(
+        '正在申请 root 权限，请在弹窗中允许…',
+        'Requesting root, please allow in the dialog…',
+      ),
+      'preparingCore' => t('正在准备核心…', 'Preparing core…'),
+      'downloadingCore' => t(
+        '正在下载核心 $message$pct$size',
+        'Downloading core $message$pct$size',
+      ),
+      'startingDaemon' => t('正在启动守护进程…', 'Starting daemon…'),
+      'applyingRules' => t('正在写入透明代理规则…', 'Applying proxy rules…'),
+      'done' => t('启动成功', 'Started'),
+      'failed' => t('启动失败', 'Start failed'),
+      _ => stage,
+    };
+  }
+}
+
 class RootProxy {
   RootProxy._();
+
+  /// Current start/download stage, null when idle. Fed by native
+  /// rootProxyProgress events (wired in controller init) and set
+  /// optimistically by [start]/[kernelUpdate] so the UI reacts to the
+  /// tap immediately.
+  static final ValueNotifier<RootProxyProgress?> progress =
+      ValueNotifier<RootProxyProgress?>(null);
+
+  static void onProgressEvent(dynamic arguments) {
+    final map = arguments as Map? ?? const {};
+    progress.value = RootProxyProgress(
+      stage: map['stage']?.toString() ?? '',
+      percent: (map['percent'] as num?)?.toInt() ?? -1,
+      downloaded: (map['downloaded'] as num?)?.toInt() ?? -1,
+      total: (map['total'] as num?)?.toInt() ?? -1,
+      message: map['message']?.toString() ?? '',
+    );
+  }
+
+  static void clearProgress() => progress.value = null;
 
   static const redirPort = 9797;
   static const tproxyPort = 9898;
@@ -87,7 +152,7 @@ class RootProxy {
     return res ?? {};
   }
 
-  static Future<({bool ok, String message})> start({
+  static Future<({bool ok, String message, String code})> start({
     required String configYaml,
     required int mixedPort,
     required List<String> bypassPackages,
@@ -96,6 +161,7 @@ class RootProxy {
     required bool enableIpv6,
     required String homeDir,
   }) async {
+    progress.value = const RootProxyProgress(stage: 'requestingRoot');
     final res = await _invoke('rootProxyStart', {
       'config': configYaml,
       'mixedPort': mixedPort,
@@ -105,7 +171,11 @@ class RootProxy {
       'enableIpv6': enableIpv6,
       'homeDir': homeDir,
     });
-    return (ok: res['ok'] == true, message: res['message']?.toString() ?? '');
+    return (
+      ok: res['ok'] == true,
+      message: res['message']?.toString() ?? '',
+      code: res['code']?.toString() ?? '',
+    );
   }
 
   static Future<({bool ok, String message})> reload({
@@ -260,15 +330,24 @@ class RootProxy {
     );
   }
 
-  static Future<({bool ok, String message, String version})> kernelUpdate(
-    int mixedPort,
-  ) async {
-    final res = await _invoke('kernelUpdate', {'mixedPort': mixedPort});
-    return (
-      ok: res['ok'] == true,
-      message: res['message']?.toString() ?? '',
-      version: res['version']?.toString() ?? '',
-    );
+  static Future<
+    ({bool ok, String message, String version, String code})
+  >
+  kernelUpdate(int mixedPort) async {
+    progress.value = const RootProxyProgress(stage: 'requestingRoot');
+    try {
+      final res = await _invoke('kernelUpdate', {'mixedPort': mixedPort});
+      return (
+        ok: res['ok'] == true,
+        message: res['message']?.toString() ?? '',
+        version: res['version']?.toString() ?? '',
+        code: res['code']?.toString() ?? '',
+      );
+    } finally {
+      // Keep a failed stage visible until the alert is dismissed by the
+      // caller; clear only the in-flight stages here.
+      if (progress.value?.isActive ?? false) clearProgress();
+    }
   }
 
   /// Auto-update: at most once per day, only when the toggle is on.
@@ -284,9 +363,19 @@ class RootProxy {
     final check = await kernelCheckUpdate(mixedPort);
     if (!check.ok || !check.hasUpdate) return null;
     final res = await kernelUpdate(mixedPort);
+    final zh = Platform.localeName.toLowerCase().startsWith('zh');
+    if (!res.ok) {
+      // Keep the failed stage until the caller shows the alert.
+    } else {
+      clearProgress();
+    }
     return res.ok
-        ? 'Mihomo 内核已自动更新：${res.message}'
-        : 'Mihomo 内核自动更新失败：${res.message}';
+        ? (zh
+              ? 'Mihomo 内核已自动更新：${res.message}'
+              : 'Mihomo core auto-updated: ${res.message}')
+        : (zh
+              ? 'Mihomo 内核自动更新失败：${res.message}'
+              : 'Mihomo core auto-update failed: ${res.message}');
   }
 
   // ------------------------------------------- daemon controller API ----

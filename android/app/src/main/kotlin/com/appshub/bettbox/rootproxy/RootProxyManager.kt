@@ -1,8 +1,16 @@
 package com.appshub.bettbox.rootproxy
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.ComponentName
 import android.content.Context
+import android.content.Intent
+import android.os.Build
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import com.appshub.bettbox.BettboxApplication
+import com.appshub.bettbox.R
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
@@ -29,35 +37,125 @@ object RootProxyManager {
     const val TPROXY_PORT = 9898
     const val DNS_PORT = 1053
 
-    data class Result(val ok: Boolean, val message: String)
+    /**
+     * [code] classifies failures for user-facing alerts:
+     * rootDenied | rootTimeout | noSu | downloadFailed | rulesFailed |
+     * portInUse | configError | daemonExited | kernelMissing | generic.
+     */
+    data class Result(val ok: Boolean, val message: String, val code: String = "")
+
+    /** Start/update stage event pushed to the UI (never silent waits). */
+    data class Progress(
+        val stage: String,
+        val percent: Int = -1,
+        val downloaded: Long = -1,
+        val total: Long = -1,
+        val message: String = "",
+    )
+
+    @Volatile
+    var progressListener: ((Progress) -> Unit)? = null
+
+    fun emitProgress(
+        stage: String,
+        percent: Int = -1,
+        downloaded: Long = -1,
+        total: Long = -1,
+        message: String = "",
+    ) {
+        runCatching {
+            progressListener?.invoke(Progress(stage, percent, downloaded, total, message))
+        }
+    }
 
     private val context: Context get() = BettboxApplication.getAppContext()
 
     // ------------------------------------------------------------ su ----
-    /** Run a shell script as root; returns exit code to combined output. */
-    fun suExec(script: String, timeoutSec: Long = 60): Pair<Int, String> {
-        return try {
-            val process = ProcessBuilder("su", "-c", script)
-                .redirectErrorStream(true)
-                .start()
-            val output = StringBuilder()
-            val reader = Thread {
+    data class SuResult(val code: Int, val output: String, val failure: String = "")
+
+    /**
+     * Run a shell script as root. [failure] distinguishes a missing su
+     * binary (noSu) and a grant-dialog timeout (rootTimeout) from a plain
+     * non-zero exit; [onLine] receives output lines in real time.
+     */
+    fun suExecRaw(
+        script: String,
+        timeoutSec: Long = 60,
+        onLine: ((String) -> Unit)? = null,
+    ): SuResult {
+        val process = try {
+            ProcessBuilder("su", "-c", script).redirectErrorStream(true).start()
+        } catch (e: Exception) {
+            Log.e(TAG, "suExec failed to spawn su", e)
+            return SuResult(-1, "su failed: ${e.message}", "noSu")
+        }
+        val output = StringBuilder()
+        val reader = Thread {
+            runCatching {
                 process.inputStream.bufferedReader().forEachLine { line ->
                     synchronized(output) { output.appendLine(line) }
+                    onLine?.invoke(line)
                 }
             }
-            reader.start()
-            val finished = process.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                return -1 to "su command timed out after ${timeoutSec}s\n$output"
-            }
-            reader.join(2000)
-            process.exitValue() to output.toString().trim()
-        } catch (e: Exception) {
-            Log.e(TAG, "suExec failed", e)
-            -1 to "su failed: ${e.message} (is root granted to Bettbox?)"
         }
+        reader.start()
+        val finished = process.waitFor(timeoutSec, java.util.concurrent.TimeUnit.SECONDS)
+        if (!finished) {
+            process.destroyForcibly()
+            reader.join(1000)
+            return SuResult(
+                -1,
+                "su command timed out after ${timeoutSec}s\n$output",
+                "rootTimeout",
+            )
+        }
+        reader.join(2000)
+        return SuResult(process.exitValue(), output.toString().trim())
+    }
+
+    /** Run a shell script as root; returns exit code to combined output. */
+    fun suExec(script: String, timeoutSec: Long = 60): Pair<Int, String> {
+        val r = suExecRaw(script, timeoutSec)
+        return r.code to r.output
+    }
+
+    /**
+     * Explicit root-grant step so a denied/timed-out grant is reported as
+     * such instead of surfacing as a generic start failure. Emits the
+     * requestingRoot stage and logs the outcome to startup.log.
+     */
+    fun requestRoot(timeoutSec: Long = 60): Result {
+        emitProgress("requestingRoot")
+        val r = suExecRaw("id -u", timeoutSec)
+        val uid = r.output.lineSequence().lastOrNull { it.trim().all { c -> c.isDigit() } }
+            ?.trim()?.toIntOrNull()
+        return when {
+            r.failure == "noSu" -> {
+                appendEventBestEffort("FAILED: no su binary (device not rooted?)")
+                Result(false, "No su binary found. This device may not be rooted.", "noSu")
+            }
+            r.failure == "rootTimeout" -> {
+                Result(
+                    false,
+                    "Root authorization timed out after ${timeoutSec}s. " +
+                        "The KernelSU/Magisk grant dialog may not have been answered.",
+                    "rootTimeout",
+                )
+            }
+            r.code == 0 && uid == 0 -> Result(true, "root granted")
+            else -> Result(
+                false,
+                "Root authorization was denied (su exit=${r.code}: ${r.output}).",
+                "rootDenied",
+            )
+        }
+    }
+
+    /** Log without assuming root (used before grant succeeds). */
+    private fun appendEventBestEffort(message: String) {
+        // Writing under /data/adb needs root, and retrying su here would
+        // pop a second grant dialog; the UI alert is the primary signal.
+        Log.w(TAG, message)
     }
 
     private fun stageDir(): File =
@@ -83,7 +181,13 @@ object RootProxyManager {
      * its recorded version differs from the bundled one, so a kernel update
      * done in-app is not silently downgraded by the next start.
      */
-    fun installFiles(configYaml: String?, proxyConf: String?, homeDir: String? = null): Result {
+    fun installFiles(
+        configYaml: String?,
+        proxyConf: String?,
+        homeDir: String? = null,
+        mixedPort: Int = 7890,
+    ): Result {
+        emitProgress("preparingCore")
         val proxyScript = stageAsset("bettbox-proxy.sh")
         val serviceScript = stageAsset("bettbox-service.sh")
         val staged = mutableListOf(proxyScript, serviceScript)
@@ -106,8 +210,30 @@ object RootProxyManager {
                 compareVersions(installedVersion.lineSequence().firstOrNull()?.trim() ?: "", bundled) < 0)
 
         var binaryGz: File? = null
+        var binaryVersion = bundled
         if (needBinary) {
-            binaryGz = stageAsset("mihomo-arm64.gz")
+            // Prefer the bundled core (no network, no wait). Only when the
+            // asset is missing/corrupt do we download, with progress.
+            binaryGz = runCatching { stageAsset("mihomo-arm64.gz") }
+                .getOrNull()?.takeIf { it.length() > 1_000_000 }
+            if (binaryGz == null && configYaml == null) {
+                // Probe-only callers (environment check) must not trigger
+                // a surprise download; start paths pass a config.
+                return Result(
+                    false,
+                    "Mihomo core is missing; it will be downloaded on start.",
+                    "kernelMissing",
+                )
+            }
+            if (binaryGz == null) {
+                appendEvent("core missing and no bundled asset: downloading latest mihomo")
+                val downloaded = downloadKernelGz(mixedPort)
+                if (!downloaded.ok) return downloaded
+                binaryVersion = downloaded.message
+                binaryGz = File(stageDir(), "mihomo-download.gz")
+            } else {
+                emitProgress("preparingCore", message = "extracting bundled core $bundled")
+            }
             staged += binaryGz
         }
 
@@ -124,7 +250,7 @@ object RootProxyManager {
             sb.appendLine("chmod 755 $BASE/mihomo.new")
             sb.appendLine("$BASE/mihomo.new -v >/dev/null")
             sb.appendLine("mv $BASE/mihomo.new $BASE/mihomo")
-            sb.appendLine("echo '$bundled' > $BASE/mihomo-version.txt")
+            sb.appendLine("echo '$binaryVersion' > $BASE/mihomo-version.txt")
         }
         if (homeDir != null) {
             // Sync data the daemon needs under /data/adb/bettbox so boot
@@ -148,17 +274,58 @@ object RootProxyManager {
     }
 
     // --------------------------------------------------------- control ----
-    fun start(configYaml: String, proxyConf: String, homeDir: String? = null): Result {
-        appendEvent("app: manual start")
-        val install = installFiles(configYaml, proxyConf, homeDir)
-        if (!install.ok) return install
+    /** Classify a daemon-script failure for the alert dialog. */
+    fun classifyStartFailure(out: String): String = when {
+        out.contains("already in use by another process") -> "portInUse"
+        out.contains("config test failed") -> "configError"
+        out.contains("missing or not executable") -> "kernelMissing"
+        out.contains("applying IPv4 rules failed") -> "rulesFailed"
+        out.contains("daemon exited early") ||
+            out.contains("did not open redir port") -> "daemonExited"
+        else -> "generic"
+    }
+
+    private fun runStartScript(): SuResult {
+        emitProgress("startingDaemon")
+        return suExecRaw("$BASE/bettbox-proxy.sh start", 90) { line ->
+            when {
+                line.contains("STAGE:applyingRules") -> emitProgress("applyingRules")
+                line.contains("STAGE:startingDaemon") -> emitProgress("startingDaemon")
+            }
+        }
+    }
+
+    fun start(
+        configYaml: String,
+        proxyConf: String,
+        homeDir: String? = null,
+        mixedPort: Int = 7890,
+    ): Result {
+        val root = requestRoot()
+        if (!root.ok) {
+            emitProgress("failed", message = root.message)
+            return root
+        }
+        appendEvent("app: manual start (root granted)")
+        val install = installFiles(configYaml, proxyConf, homeDir, mixedPort)
+        if (!install.ok) {
+            appendEvent("FAILED: prepare core/install: ${install.message}")
+            emitProgress("failed", message = install.message)
+            return install
+        }
         val (probe, warnings) = applyProbeDegrade(proxyConf)
-        val (code, out) = suExec("$BASE/bettbox-proxy.sh start", 90)
+        val r = runStartScript()
         val warnText = if (warnings.isEmpty()) "" else "\nWARN: " + warnings.joinToString("; ")
-        return if (code == 0 && out.contains("RUNNING")) {
-            Result(true, out + warnText)
+        return if (r.code == 0 && r.output.contains("RUNNING")) {
+            emitProgress("done", percent = 100)
+            Result(true, r.output + warnText)
         } else {
-            Result(false, "start failed (code=$code): $out$warnText\nprobe:\n$probe")
+            val code = if (r.failure.isNotEmpty()) r.failure
+            else classifyStartFailure(r.output)
+            val message = "start failed (code=${r.code}): ${r.output}$warnText\nprobe:\n$probe"
+            appendEvent("FAILED: start ($code): ${r.output.lineSequence().lastOrNull { it.contains("ERROR") } ?: r.output.take(200)}")
+            emitProgress("failed", message = message)
+            Result(false, message, code)
         }
     }
 
@@ -245,11 +412,93 @@ object RootProxyManager {
         else Result(false, "cleanup failed (code=$code): $out")
     }
 
-    /** Start from the already-installed config (QS tile cold path). */
+    /**
+     * Start from the already-installed config (QS tile cold path). The app
+     * may not be in the foreground, so any failure also posts a system
+     * notification with the reason instead of failing silently.
+     */
     fun startInstalled(): Result {
-        val (code, out) = suExec("$BASE/bettbox-proxy.sh start", 90)
-        return if (code == 0 && out.contains("RUNNING")) Result(true, out)
-        else Result(false, "start failed (code=$code): $out")
+        val root = requestRoot(30)
+        if (!root.ok) {
+            notifyStartFailure(root.message, root.code)
+            return root
+        }
+        appendEvent("tile: cold start")
+        val r = runStartScript()
+        return if (r.code == 0 && r.output.contains("RUNNING")) {
+            emitProgress("done", percent = 100)
+            Result(true, r.output)
+        } else {
+            val code = if (r.failure.isNotEmpty()) r.failure
+            else classifyStartFailure(r.output)
+            val message = "start failed (code=${r.code}): ${r.output}"
+            appendEvent("FAILED: tile cold start ($code)")
+            emitProgress("failed", message = message)
+            notifyStartFailure(message, code)
+            Result(false, message, code)
+        }
+    }
+
+    /** High-priority notification for tile/background start failures. */
+    fun notifyStartFailure(message: String, code: String = "") {
+        runCatching {
+            val ctx = context
+            val manager = ctx.getSystemService(NotificationManager::class.java) ?: return
+            val channelId = "Bettbox_Alerts"
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                manager.getNotificationChannel(channelId) == null
+            ) {
+                manager.createNotificationChannel(
+                    NotificationChannel(
+                        channelId,
+                        "Bettbox Alerts",
+                        NotificationManager.IMPORTANCE_HIGH,
+                    ),
+                )
+            }
+            val zh = java.util.Locale.getDefault().language == "zh"
+            val title = when (code) {
+                "rootDenied", "rootTimeout", "noSu" ->
+                    if (zh) "透明代理启动失败：未获得 root 权限"
+                    else "Transparent proxy failed: root not granted"
+                else ->
+                    if (zh) "透明代理启动失败" else "Transparent proxy failed to start"
+            }
+            val hint = when (code) {
+                "rootDenied" ->
+                    if (zh) "请在 KernelSU/Magisk 中给 Bettbox TProxy 授权 root 后重试。"
+                    else "Grant root to Bettbox TProxy in KernelSU/Magisk, then retry."
+                "rootTimeout" ->
+                    if (zh) "root 授权超时，请重新点击并及时确认授权弹窗。"
+                    else "Root grant timed out; tap again and confirm the dialog promptly."
+                "noSu" ->
+                    if (zh) "未找到 su，设备可能未 root。"
+                    else "No su binary found; the device may not be rooted."
+                else -> message.lineSequence()
+                    .lastOrNull { it.contains("ERROR") } ?: message.take(160)
+            }
+            val intent = Intent().apply {
+                component = ComponentName(ctx.packageName, "com.appshub.bettbox.MainActivity")
+                action = Intent.ACTION_MAIN
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val flags = if (Build.VERSION.SDK_INT >= 31) {
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val notification = NotificationCompat.Builder(ctx, channelId)
+                .setSmallIcon(R.drawable.ic)
+                .setContentTitle(title)
+                .setContentText(hint)
+                .setStyle(NotificationCompat.BigTextStyle().bigText("$hint\n$message"))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(PendingIntent.getActivity(ctx, 2, intent, flags))
+                .build()
+            manager.notify(1001, notification)
+        }.onFailure { Log.e(TAG, "notifyStartFailure failed", it) }
     }
 
     fun stop(): Result {
@@ -327,7 +576,18 @@ object RootProxyManager {
         return parsed ?: bundledKernelVersion()
     }
 
-    private fun httpGet(url: String, mixedPort: Int, preferProxy: Boolean): ByteArray {
+    /**
+     * Streaming download with progress callbacks (percent -1 when the
+     * server sends no Content-Length). Tries proxy/direct in the order
+     * implied by [preferProxy], following redirects manually so the
+     * proxy choice is preserved across hops.
+     */
+    private fun httpDownload(
+        url: String,
+        mixedPort: Int,
+        preferProxy: Boolean,
+        onProgress: ((downloaded: Long, total: Long) -> Unit)? = null,
+    ): ByteArray {
         val attempts = if (preferProxy && mixedPort > 0) listOf(true, false) else listOf(false, true)
         var lastError: Exception? = null
         for (useProxy in attempts) {
@@ -352,7 +612,25 @@ object RootProxyManager {
                         current = conn.getHeaderField("Location") ?: throw Exception("redirect without Location")
                         conn.disconnect()
                     } else if (code == 200) {
-                        return conn.inputStream.use { it.readBytes() }
+                        val total = conn.contentLengthLong
+                        val out = java.io.ByteArrayOutputStream()
+                        conn.inputStream.use { input ->
+                            val buffer = ByteArray(64 * 1024)
+                            var downloaded = 0L
+                            var lastEmit = 0L
+                            while (true) {
+                                val n = input.read(buffer)
+                                if (n < 0) break
+                                out.write(buffer, 0, n)
+                                downloaded += n
+                                if (downloaded - lastEmit >= 256 * 1024) {
+                                    lastEmit = downloaded
+                                    onProgress?.invoke(downloaded, total)
+                                }
+                            }
+                            onProgress?.invoke(downloaded, total)
+                        }
+                        return out.toByteArray()
                     } else {
                         throw Exception("HTTP $code for $current")
                     }
@@ -364,6 +642,50 @@ object RootProxyManager {
             }
         }
         throw lastError ?: Exception("download failed")
+    }
+
+    private fun httpGet(url: String, mixedPort: Int, preferProxy: Boolean): ByteArray =
+        httpDownload(url, mixedPort, preferProxy)
+
+    /**
+     * Download the latest mihomo arm64 .gz into the stage dir as
+     * mihomo-download.gz, emitting downloadingCore progress. Used when
+     * the core is missing at start time (and no bundled asset exists).
+     * Result.message carries the downloaded tag on success.
+     */
+    fun downloadKernelGz(mixedPort: Int): Result {
+        val latest = latestKernelVersion(mixedPort)
+        if (!latest.ok) {
+            emitProgress("failed", message = latest.message)
+            return Result(false, latest.message, "downloadFailed")
+        }
+        val tag = latest.message
+        val asset = "mihomo-android-arm64-v8-$tag.gz"
+        val url = "https://github.com/MetaCubeX/mihomo/releases/download/$tag/$asset"
+        appendEvent("downloading core $tag (missing at start)")
+        emitProgress("downloadingCore", percent = 0, downloaded = 0, message = tag)
+        return try {
+            val bytes = httpDownload(url, mixedPort, preferProxy = isRunning()) { downloaded, total ->
+                emitProgress(
+                    "downloadingCore",
+                    percent = if (total > 0) (downloaded * 100 / total).toInt() else -1,
+                    downloaded = downloaded,
+                    total = total,
+                    message = tag,
+                )
+            }
+            if (bytes.size < 1_000_000) {
+                throw Exception("downloaded core too small (${bytes.size} bytes)")
+            }
+            File(stageDir(), "mihomo-download.gz").writeBytes(bytes)
+            appendEvent("core download complete: $tag (${bytes.size} bytes)")
+            emitProgress("preparingCore", percent = 100, message = tag)
+            Result(true, tag)
+        } catch (e: Exception) {
+            appendEvent("FAILED: core download $tag: ${e.message}")
+            emitProgress("failed", message = "core download failed: ${e.message}")
+            Result(false, "core download failed: ${e.message}", "downloadFailed")
+        }
     }
 
     fun latestKernelVersion(mixedPort: Int): Result {
@@ -398,6 +720,11 @@ object RootProxyManager {
      * if it was running; roll back on any failure after replacement.
      */
     fun updateKernel(mixedPort: Int): Result {
+        val root = requestRoot()
+        if (!root.ok) {
+            emitProgress("failed", message = root.message)
+            return root
+        }
         val latest = latestKernelVersion(mixedPort)
         if (!latest.ok) return latest
         val tag = latest.message
@@ -409,18 +736,37 @@ object RootProxyManager {
         val url = "https://github.com/MetaCubeX/mihomo/releases/download/$tag/$asset"
         val gzFile = File(stageDir(), asset)
         val binFile = File(stageDir(), "mihomo.new")
+        appendEvent("downloading core update $tag (current $current)")
+        emitProgress("downloadingCore", percent = 0, downloaded = 0, message = tag)
         try {
-            val bytes = httpGet(url, mixedPort, preferProxy = isRunning())
+            val bytes = httpDownload(url, mixedPort, preferProxy = isRunning()) { downloaded, total ->
+                emitProgress(
+                    "downloadingCore",
+                    percent = if (total > 0) (downloaded * 100 / total).toInt() else -1,
+                    downloaded = downloaded,
+                    total = total,
+                    message = tag,
+                )
+            }
             gzFile.writeBytes(bytes)
             GZIPInputStream(gzFile.inputStream()).use { input ->
                 FileOutputStream(binFile).use { input.copyTo(it) }
             }
             if (binFile.length() < 1_000_000) {
-                return Result(false, "downloaded kernel too small (${binFile.length()} bytes), aborted")
+                appendEvent("FAILED: core download $tag too small (${binFile.length()} bytes)")
+                emitProgress("failed", message = "downloaded kernel too small")
+                return Result(
+                    false,
+                    "downloaded kernel too small (${binFile.length()} bytes), aborted",
+                    "downloadFailed",
+                )
             }
         } catch (e: Exception) {
-            return Result(false, "kernel download failed: ${e.message}")
+            appendEvent("FAILED: core download $tag: ${e.message}")
+            emitProgress("failed", message = "kernel download failed: ${e.message}")
+            return Result(false, "kernel download failed: ${e.message}", "downloadFailed")
         }
+        emitProgress("preparingCore", percent = 100, message = tag)
 
         val wasRunning = isRunning()
         // Verify the new binary runs before touching the installed one.

@@ -864,13 +864,21 @@ class _RootProxySectionState extends State<RootProxySection> {
         ),
         ListItem(
           title: Text(t('内核更新', 'Kernel update')),
-          subtitle: Text(
-            t(
-              '当前 Mihomo：${_kernelVersion.isEmpty ? '未知' : _kernelVersion}'
-                  '${_latestVersion.isEmpty ? '' : '，最新：$_latestVersion'}',
-              'Current Mihomo: ${_kernelVersion.isEmpty ? 'unknown' : _kernelVersion}'
-                  '${_latestVersion.isEmpty ? '' : ', latest: $_latestVersion'}',
-            ),
+          subtitle: ValueListenableBuilder<RootProxyProgress?>(
+            valueListenable: RootProxy.progress,
+            builder: (_, progress, _) {
+              final base = t(
+                '当前 Mihomo：${_kernelVersion.isEmpty ? '未知' : _kernelVersion}'
+                    '${_latestVersion.isEmpty ? '' : '，最新：$_latestVersion'}',
+                'Current Mihomo: ${_kernelVersion.isEmpty ? 'unknown' : _kernelVersion}'
+                    '${_latestVersion.isEmpty ? '' : ', latest: $_latestVersion'}',
+              );
+              if (progress == null || !progress.isActive) {
+                return Text(base);
+              }
+              final zh = Localizations.localeOf(context).languageCode == 'zh';
+              return Text('$base\n${progress.label(zh)}');
+            },
           ),
           trailing: TextButton(
             onPressed: _busy
@@ -893,8 +901,25 @@ class _RootProxySectionState extends State<RootProxySection> {
                       );
                       return;
                     }
-                    final res = await RootProxy.kernelUpdate(_mixedPort);
-                    await _show(res.message);
+                    // Download progress shows in the subtitle below and
+                    // on the home start button; failure offers retry.
+                    while (true) {
+                      final res = await RootProxy.kernelUpdate(_mixedPort);
+                      if (res.ok) {
+                        await _show(res.message);
+                        break;
+                      }
+                      final retry = await globalState.showMessage(
+                        title: t('核心下载/更新失败', 'Core download/update failed'),
+                        message: TextSpan(
+                          text: '${res.message}\n\n'
+                              '${t('请检查网络后重试；下载优先走当前代理，失败后直连。', 'Check the network and retry; download prefers the current proxy, then direct.')}',
+                        ),
+                        confirmText: t('重试', 'Retry'),
+                      );
+                      RootProxy.clearProgress();
+                      if (retry != true) break;
+                    }
                   }),
             child: Text(t('检查更新', 'Check')),
           ),

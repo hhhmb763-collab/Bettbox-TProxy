@@ -29,6 +29,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'common/common.dart';
 import 'controller.dart';
+import 'views/root_proxy_logs.dart';
 import 'models/models.dart';
 
 typedef UpdateTasks = List<FutureOr<void> Function()>;
@@ -859,13 +860,28 @@ class GlobalState {
     if (system.isAndroid && await RootProxy.enabled) {
       // Transparent mode: root daemon instead of VpnService TUN. The
       // embedded core stays listener-less to avoid port conflicts.
-      final res = await startRootProxy();
-      if (!res.ok) {
+      // Failures are never silent: alert dialog with reason, retry and
+      // a jump to the transparent-proxy logs.
+      while (true) {
+        final res = await startRootProxy();
+        if (res.ok) {
+          if (res.message.contains('WARN')) {
+            commonPrint.warn(res.message, module: 'RootProxy');
+          }
+          final zh = _isZhLocale;
+          showNotifier(
+            zh
+                ? '透明代理已启动（TCP→9797，UDP→9898）'
+                : 'Transparent proxy started (TCP→9797, UDP→9898)',
+          );
+          Future.delayed(const Duration(seconds: 2), RootProxy.clearProgress);
+          break;
+        }
         commonPrint.warn('Root proxy start failed: ${res.message}');
+        final action = await _showRootProxyStartFailure(res.code, res.message);
+        RootProxy.clearProgress();
+        if (action == 'retry') continue;
         throw Exception(res.message);
-      }
-      if (res.message.contains('WARN')) {
-        commonPrint.warn(res.message, module: 'RootProxy');
       }
       startTime ??= DateTime.now();
       final prefs = await preferences.sharedPreferencesCompleter.future;
@@ -932,6 +948,145 @@ class GlobalState {
       await prefs?.setBool('is_tun_running', false);
     }
     stopUpdateTasks();
+  }
+
+
+  bool get _isZhLocale {
+    final context = navigatorKey.currentContext;
+    return context != null &&
+        Localizations.localeOf(context).languageCode == 'zh';
+  }
+
+  /// Strong alert for transparent-proxy start failures. Returns
+  /// 'retry', 'logs' or null (dismissed). Root grant failures get
+  /// KernelSU/Magisk guidance, split by denied vs timeout vs no su.
+  Future<String?> _showRootProxyStartFailure(
+    String code,
+    String message,
+  ) async {
+    final zh = _isZhLocale;
+    String t(String zhText, String enText) => zh ? zhText : enText;
+    final (title, body) = switch (code) {
+      'rootDenied' => (
+        t('未获得 root 权限', 'Root permission denied'),
+        t(
+          'Root 授权被拒绝，透明代理无法启动。\n\n'
+              '请打开 KernelSU / Magisk，在超级用户列表中给「Bettbox TProxy」授权 root，然后点重试。',
+          'Root authorization was denied, so the transparent proxy cannot start.\n\n'
+              'Open KernelSU / Magisk, grant root to "Bettbox TProxy" in the superuser list, then retry.',
+        ),
+      ),
+      'rootTimeout' => (
+        t('Root 授权超时', 'Root authorization timed out'),
+        t(
+          '等待 root 授权超时，授权弹窗可能没有被确认。\n\n'
+              '请点重试，并在 KernelSU / Magisk 弹窗出现时及时允许；也可以先在超级用户列表中预先给「Bettbox TProxy」授权。',
+          'Timed out waiting for root authorization; the grant dialog may not have been confirmed.\n\n'
+              'Retry and allow the KernelSU / Magisk dialog promptly, or pre-grant root to "Bettbox TProxy" in the superuser list.',
+        ),
+      ),
+      'noSu' => (
+        t('未找到 root 环境', 'No root environment found'),
+        t(
+          '未找到 su，设备可能未 root。透明代理需要 root 权限才能写入 iptables 规则。',
+          'No su binary found; the device may not be rooted. The transparent proxy needs root to write iptables rules.',
+        ),
+      ),
+      'downloadFailed' => (
+        t('核心下载失败', 'Core download failed'),
+        t(
+          'Mihomo 核心缺失且下载失败，透明代理无法启动。\n\n'
+              '请检查网络后重试；下载会优先走当前代理，失败后直连重试。',
+          'The Mihomo core is missing and its download failed.\n\n'
+              'Check the network and retry; the download prefers the current proxy and falls back to direct.',
+        ),
+      ),
+      'portInUse' => (
+        t('端口被占用', 'Port already in use'),
+        t(
+          '9797 / 9898 / 1053 之一已被其他进程占用（可能另一个代理正在运行）。请停止占用进程后重试。',
+          'One of 9797 / 9898 / 1053 is already used by another process (another proxy may be running). Stop it and retry.',
+        ),
+      ),
+      'configError' => (
+        t('配置错误', 'Configuration error'),
+        t(
+          'Mihomo 配置校验未通过，守护进程未启动。请查看日志中的配置错误详情。',
+          'Mihomo config validation failed; the daemon was not started. See the logs for details.',
+        ),
+      ),
+      'rulesFailed' => (
+        t('规则写入失败', 'Failed to apply rules'),
+        t(
+          'iptables 透明代理规则写入失败，已回滚。请查看日志确认内核是否支持 TPROXY / xt_owner。',
+          'Writing iptables transparent-proxy rules failed and was rolled back. Check the logs for TPROXY / xt_owner support.',
+        ),
+      ),
+      'daemonExited' => (
+        t('守护进程启动后退出', 'Daemon exited after start'),
+        t(
+          'Mihomo 守护进程启动后立即退出或未监听 9797。请查看透明代理日志定位原因。',
+          'The Mihomo daemon exited right after start or never listened on 9797. See the transparent proxy logs.',
+        ),
+      ),
+      'kernelMissing' => (
+        t('核心缺失', 'Core missing'),
+        t(
+          'Mihomo 核心文件缺失或不可执行。重试会重新准备/下载核心。',
+          'The Mihomo core binary is missing or not executable. Retrying will prepare/download it again.',
+        ),
+      ),
+      _ => (
+        t('透明代理启动失败', 'Transparent proxy failed to start'),
+        t('启动失败，详情见下方与日志。', 'Start failed; see details below and the logs.'),
+      ),
+    };
+    final detail = message.trim();
+    final action = await showCommonDialog<String>(
+      dismissible: false,
+      child: Builder(
+        builder: (context) {
+          return CommonDialog(
+            title: title,
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop('logs'),
+                child: Text(t('查看日志', 'View logs')),
+              ),
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(null),
+                child: Text(t('关闭', 'Close')),
+              ),
+              TextButton(
+                onPressed: () => Navigator.of(context).pop('retry'),
+                child: Text(t('重试', 'Retry')),
+              ),
+            ],
+            child: Container(
+              width: 320,
+              constraints: const BoxConstraints(maxHeight: 320),
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  detail.isEmpty ? body : '$body\n\n$detail',
+                  style: const TextStyle(fontSize: 14, height: 1.5),
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    if (action == 'logs') {
+      final context = navigatorKey.currentContext;
+      if (context != null && context.mounted) {
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => const RootProxyLogsPage(),
+          ),
+        );
+      }
+    }
+    return action;
   }
 
   Future<bool?> showMessage({
